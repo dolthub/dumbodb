@@ -59,6 +59,41 @@ func matchPartialFilterColl(doc, filter *types.Document, cmp *collation.Comparat
 	return (*fn)(doc, filter, cmp)
 }
 
+// DocumentMatcher reports whether a document matches its filter. It is not
+// safe for concurrent use.
+type DocumentMatcher func(doc *types.Document) (bool, error)
+
+// PlanMatchers makes the matchers a trial of plans applies to the documents
+// each plan reads, under the simple collation.
+type PlanMatchers interface {
+	// CollectionScan matches what a collection scan reads.
+	CollectionScan(filter *types.Document) DocumentMatcher
+	// IndexScan matches what an index scan reads, all within its bounds.
+	IndexScan(filter *types.Document) DocumentMatcher
+	// WholeIndexScan matches what a scan of all of an index led by field reads,
+	// deciding filter's conditions on field first. ok is false when an index
+	// serves none of them.
+	WholeIndexScan(filter *types.Document, field string) (matcher DocumentMatcher, ok bool)
+}
+
+// planMatchers is set once by the handler layer's init, which Go runs before
+// any reader.
+var planMatchers PlanMatchers
+
+// RegisterPlanMatchers installs m. The handler layer must call this once at
+// process init.
+func RegisterPlanMatchers(m PlanMatchers) {
+	planMatchers = m
+}
+
+// GetPlanMatchers returns the registered PlanMatchers.
+func GetPlanMatchers() (PlanMatchers, error) {
+	if planMatchers == nil {
+		return nil, fmt.Errorf("backends: plan matchers not registered")
+	}
+	return planMatchers, nil
+}
+
 // filterCanonicalizer and partialFilterCompiler are set once by the handler
 // layer's init, which Go runs before any reader.
 var (

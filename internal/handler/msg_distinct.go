@@ -151,13 +151,21 @@ func (h *Handler) MsgDistinct(connCtx context.Context, msg *wire.OpMsg) (*wire.O
 // of collection c that match params, by the fastest path available. cmp is
 // params' collation comparator, nil when simple.
 func (h *Handler) execDistinct(ctx context.Context, c backends.Collection, params *common.DistinctParams, cmp *collation.Comparator) (*types.Array, error) {
+	distinct, _, err := h.execDistinctReading(ctx, c, params, cmp)
+	return distinct, err
+}
+
+// execDistinctReading is execDistinct that also returns how many matching
+// documents it read, zero when the values came from an index.
+func (h *Handler) execDistinctReading(ctx context.Context, c backends.Collection, params *common.DistinctParams, cmp *collation.Comparator) (*types.Array, int32, error) {
 	// With no filter, MongoDB answers distinct from an index led by the key
 	// (DISTINCT_SCAN) and returns its index keys rather than document values.
 	hinted := params.Hint != nil && !backends.HintIsNatural(params.Hint)
-	if params.Filter.Len() == 0 && cmp == nil {
+	natural := backends.HintIsNatural(params.Hint)
+	if params.Filter.Len() == 0 && cmp == nil && !natural {
 		idx, err := distinctScanIndex(ctx, c, params.Key)
 		if err != nil {
-			return nil, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
+			return nil, 0, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
 		}
 		// A hint to another index rules out the scan of this one.
 		if idx != nil && hinted && backends.MatchHintedIndex(params.Hint, []backends.IndexInfo{*idx}) != idx.Name {
@@ -166,24 +174,24 @@ func (h *Handler) execDistinct(ctx context.Context, c backends.Collection, param
 		if idx != nil {
 			distinct, err := distinctFromIndexKeys(ctx, c, params.Key, idx)
 			if err != nil {
-				return nil, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
+				return nil, 0, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
 			}
-			return distinct, nil
+			return distinct, 0, nil
 		}
 	}
 
-	if cmp == nil && !hinted && params.Filter.Len() == 1 && params.Filter.Keys()[0] == params.Key && !h.DisablePushdown {
+	if cmp == nil && !hinted && !natural && params.Filter.Len() == 1 && params.Filter.Keys()[0] == params.Key && !h.DisablePushdown {
 		if ds, ok := c.(backends.DistinctScanner); ok {
 			res, err := ds.DistinctScan(ctx, &backends.DistinctParams{Key: params.Key, Filter: params.Filter})
 			if err != nil {
-				return nil, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
+				return nil, 0, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
 			}
 			if res != nil {
 				distinct, err := common.DedupDistinctValues(res.Values)
 				if err != nil {
-					return nil, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
+					return nil, 0, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
 				}
-				return distinct, nil
+				return distinct, 0, nil
 			}
 		}
 	}
@@ -204,19 +212,20 @@ func (h *Handler) execDistinct(ctx context.Context, c backends.Collection, param
 
 	queryRes, err := c.Query(ctx, &qp)
 	if err != nil {
-		return nil, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
+		return nil, 0, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
 	}
 
 	closer.Add(queryRes.Iter)
 
 	iter := common.FilterIteratorPlan(iterator.WithContext(ctx, queryRes.Iter), closer, params.Filter, cmp, queryPlanMode(ctx, c, params.Filter, params.Hint, queryRes))
 
-	distinct, err := common.FilterDistinctValues(iter, params.Key, cmp)
+	matched := &countingIterator{DocumentsIterator: iter}
+	distinct, err := common.FilterDistinctValues(matched, params.Key, cmp)
 	if err != nil {
-		return nil, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
+		return nil, 0, handleMaxTimeMSError(err, params.MaxTimeMS, "distinct")
 	}
 
-	return distinct, nil
+	return distinct, matched.n, nil
 }
 
 // distinctScanIndex returns the index MongoDB would use for an unfiltered,

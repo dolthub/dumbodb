@@ -641,7 +641,7 @@ func wrapFindExecutorError(err error, ns string) error {
 		return err
 	}
 	inner := cmdErr.Err().Error()
-	if strings.Contains(inner, "Executor error during") {
+	if strings.Contains(inner, "Executor error during") || strings.HasPrefix(inner, common.PlanTrialErrorPrefix) {
 		return err
 	}
 	return handlererrors.NewCommandErrorMsg(

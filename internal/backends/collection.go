@@ -300,6 +300,10 @@ type ExplainParams struct {
 	// CountOnly is set for a pipeline that only counts the documents Filter
 	// matches in a $group, which MongoDB plans as a GROUP over a scan.
 	CountOnly bool
+
+	// SBE is set for an aggregation mongod runs in its SBE engine, which plans
+	// an $or without SUBPLAN.
+	SBE bool
 }
 
 type ExplainResult struct {

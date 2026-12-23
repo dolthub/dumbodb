@@ -31,7 +31,7 @@ import (
 // TestClusteredScan checks _id ranges and sorts read the primary map in key
 // order, counting the document past the far bound examined as MongoDB does.
 func TestClusteredScan(t *testing.T) {
-	c := newOrScanCollection(t) // _id 1..300
+	c := newOrScanCollection(t) // _id 0..300
 	doc := func(pairs ...any) *types.Document { return must.NotFail(types.NewDocument(pairs...)) }
 	in := func(vs ...any) *types.Document { return doc("$in", must.NotFail(types.NewArray(vs...))) }
 	for _, tc := range []struct {
@@ -47,9 +47,14 @@ func TestClusteredScan(t *testing.T) {
 		{"range past the end", backends.QueryParams{Filter: doc("_id", doc("$gte", "a"))}, "CLUSTERED_IXSCAN", nil, 0, false},
 		{"range descending", backends.QueryParams{Filter: doc("_id", doc("$gt", int32(10), "$lte", int32(12))), Sort: doc("_id", int32(-1))}, "CLUSTERED_IXSCAN", []int32{12, 11}, 3, true},
 		{"in", backends.QueryParams{Filter: doc("_id", in(int32(5), int32(3), int32(7)))}, "CLUSTERED_IXSCAN", []int32{3, 4, 5, 6, 7}, 6, false},
-		{"sparse in", backends.QueryParams{Filter: doc("_id", in(int32(290), int32(3), int64(3), int32(999), 150.0))}, "CLUSTERED_IXSCAN", []int32{3, 150, 290}, 3, false},
-		{"sparse in descending", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(290), int32(150))), Sort: doc("_id", int32(-1))}, "CLUSTERED_IXSCAN", []int32{290, 150, 3}, 3, true},
-		{"sparse in beside another field", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(290)), "z", doc("$exists", false))}, "CLUSTERED_IXSCAN", []int32{3, 290}, 2, false},
+		{"sparse in", backends.QueryParams{Filter: doc("_id", in(int32(290), int32(3), int64(3), int32(999), 150.0))}, "CLUSTERED_IXSCAN", idRange(3, 300), 298, false},
+		{"sparse in descending", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(290), int32(150))), Sort: doc("_id", int32(-1))}, "CLUSTERED_IXSCAN", idRange(290, 3), 289, true},
+		{"in and a range", backends.QueryParams{Filter: doc("_id", doc("$in", in(int32(5), int32(290)).Values()[0], "$gte", int32(100), "$lt", int32(103)))}, "CLUSTERED_IXSCAN", idRange(100, 102), 4, false},
+		{"a range and an operator that bounds nothing", backends.QueryParams{Filter: doc("_id", doc("$lt", int32(4), "$ne", int32(2)))}, "CLUSTERED_IXSCAN", idRange(0, 3), 5, false},
+		{"in with null", backends.QueryParams{Filter: doc("_id", in(int32(3), types.Null))}, "CLUSTERED_IXSCAN", idRange(0, 3), 5, false},
+		{"in sorted by an unindexed field", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(5))), Sort: doc("z", int32(1))}, "CLUSTERED_IXSCAN", idRange(3, 5), 4, false},
+		{"in sorted by an indexed field", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(5))), Sort: doc("k", int32(1))}, "CLUSTERED_IXSCAN", idRange(3, 5), 4, false},
+		{"empty in", backends.QueryParams{Filter: doc("_id", in())}, "EOF", nil, 0, false},
 		{"point beside another field", backends.QueryParams{Filter: doc("_id", int32(5), "k", int32(5))}, "CLUSTERED_IXSCAN", []int32{5}, 2, false},
 		{"sort", backends.QueryParams{Sort: doc("_id", int32(-1)), Limit: 3}, "COLLSCAN", []int32{300, 299, 298}, 3, true},
 	} {
@@ -80,6 +85,19 @@ func TestClusteredScan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// idRange returns the ids from first to last, in either direction.
+func idRange(first, last int32) []int32 {
+	step := int32(1)
+	if last < first {
+		step = -1
+	}
+	ids := []int32{first}
+	for ids[len(ids)-1] != last {
+		ids = append(ids, ids[len(ids)-1]+step)
+	}
+	return ids
 }
 
 func TestKeyBytesToRecordIDIsFNV64a(t *testing.T) {

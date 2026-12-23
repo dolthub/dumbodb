@@ -30,36 +30,6 @@ import (
 	"github.com/dolthub/dumbodb/internal/util/must"
 )
 
-// streamIndexRanges serves params' filter by reading its index ranges lazily,
-// so a downstream limit stops the reads. It declines when no index serves the
-// filter or the ranges are not worth reading (indexStreamWorthReading).
-func streamIndexRanges(ctx context.Context, state *dbState, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, params *backends.QueryParams) (types.DocumentsIterator, backends.IndexInfo, bool, error) {
-	// Without a filter only a hint picks an index: its whole range.
-	hinted := params.Hint != nil && !backends.HintIsNatural(params.Hint)
-	if (params.Filter.Len() == 0 && !hinted) || params.Filter.Has("$or") {
-		return nil, backends.IndexInfo{}, false, nil
-	}
-	choice, ok := chooseIndexRange(ctx, idxInfos, params.Filter, params.Hint, params.Collation, params.Fields)
-	if !ok {
-		return nil, backends.IndexInfo{}, false, nil
-	}
-	info, idxMap := idxInfos[choice.mapIdx], idxMaps[choice.mapIdx]
-	ids := newIndexIDStream(ctx, idxMap, choice.ranges(), false, info.Multikey)
-	worth, err := indexStreamWorthReading(ctx, primary, idxMaps, choice, info, params, ids)
-	if err != nil || !worth {
-		return nil, backends.IndexInfo{}, false, err
-	}
-	return &indexRangeIter{
-		ctx:     ctx,
-		ns:      state.ns,
-		primary: primary,
-		ids:     ids,
-		fields:  params.Fields,
-		covered: coveredRead(info, params),
-		release: pinRoots(state, primary, idxMap),
-	}, info, true, nil
-}
-
 // indexStreamWorthReading reports whether streaming choice's ranges, one point
 // lookup per entry, beats a collection scan: always under a hint, for a sparse
 // index (see anySparseIndex), when the read is covered by the index so it
@@ -100,11 +70,29 @@ type indexRangeIter struct {
 	ctx        context.Context
 	ns         tree.NodeStore
 	primary    prolly.Map
-	ids        *indexIDStream
+	ids        idStream
 	fields     []string
 	// covered, when set, builds documents from their index entries.
 	covered *coveredKeys
 	release func()
+}
+
+// newIndexRangeIter keeps primary and pinned, the maps ids reads, from
+// background GC until it is closed.
+func newIndexRangeIter(ctx context.Context, state *dbState, primary prolly.Map, ids idStream, fields []string, pinned ...prolly.Map) *indexRangeIter {
+	return &indexRangeIter{ctx: ctx, ns: state.ns, primary: primary, ids: ids, fields: fields, release: pinRoots(state, append(pinned[:len(pinned):len(pinned)], primary)...)}
+}
+
+// idList is an idStream of ids already read.
+type idList [][]byte
+
+func (l *idList) next() (indexEntry, error) {
+	if len(*l) == 0 {
+		return indexEntry{}, nil
+	}
+	id := (*l)[0]
+	*l = (*l)[1:]
+	return indexEntry{id: id}, nil
 }
 
 func (it *indexRangeIter) Next() (struct{}, *types.Document, error) {
@@ -247,6 +235,12 @@ type indexIDStream struct {
 	// noGapKeys leaves keys outside the ranges uncounted, as mongod's SBE
 	// scan of an aggregate's count does.
 	noGapKeys bool
+	// underOr counts the scan as the branch'th under an OR stage, which counts
+	// the entries it returns itself.
+	underOr bool
+	branch  int
+	// read is how many keys have been counted, a trial's work so far.
+	read int
 }
 
 func newIndexIDStream(ctx context.Context, idxMap prolly.Map, ranges [][2][]byte, reverse, multikey bool) *indexIDStream {
@@ -286,23 +280,34 @@ func (s *indexIDStream) next() (indexEntry, error) {
 				return indexEntry{}, err
 			}
 		}
-		if !s.noGapKeys {
-			s.examined.keys(s.ctx, e.gapKeys)
+		if s.noGapKeys {
+			e.gapKeys = 0
 		}
 		if e.id == nil {
+			s.count(e.gapKeys, 0)
 			return e, nil
 		}
-		s.examined.keys(s.ctx, 1)
-		if s.seen == nil {
-			s.examined.entries(s.ctx, 1)
-			return e, nil
-		}
-		if _, dup := s.seen[string(e.id)]; !dup {
+		if s.seen != nil {
+			if _, dup := s.seen[string(e.id)]; dup {
+				s.count(e.gapKeys+1, 0)
+				continue
+			}
 			s.seen[string(e.id)] = struct{}{}
-			s.examined.entries(s.ctx, 1)
-			return e, nil
 		}
+		s.count(e.gapKeys+1, 1)
+		return e, nil
 	}
+}
+
+// count counts keys read and entries returned.
+func (s *indexIDStream) count(keys, returned int) {
+	s.read += keys
+	s.examined.keys(s.ctx, keys)
+	if s.underOr {
+		s.examined.branchKeys(s.ctx, s.branch, int64(keys), int64(returned))
+		return
+	}
+	s.examined.entries(s.ctx, returned)
 }
 
 // readEntry reads the next entry across the ranges, with a nil id after the

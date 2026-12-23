@@ -127,9 +127,6 @@ func TestOrBesideOtherPredicates(t *testing.T) {
 			if got := planChain(plan); !slices.Equal(got, tc.want) {
 				t.Errorf("plan %s, want %s", strings.Join(got, " > "), strings.Join(tc.want, " > "))
 			}
-			if plan.subplan {
-				t.Error("planned under SUBPLAN")
-			}
 			if examined.Docs() != tc.docs {
 				t.Errorf("examined %d docs, want %d", examined.Docs(), tc.docs)
 			}

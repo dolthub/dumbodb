@@ -117,7 +117,7 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 			Iter: newEmptyIter(),
 		}, collscanStage(), nil
 	}
-	if params != nil && filterNeverMatches(params.Filter) {
+	if params != nil && filterNeverMatches(planningFilter(params.Filter)) {
 		return &backends.QueryResult{Iter: newEmptyIter()}, &explainStage{stage: "EOF"}, nil
 	}
 
@@ -160,9 +160,31 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 				if iter, err := pointLookupByID(ctx, state.ns, m, idVal, params.OnlyRecordIDs); err == nil {
 					return &backends.QueryResult{Iter: iter}, idPointStage(), nil
 				}
-			} else if res, ok, err := clusteredQuery(ctx, state, m, params); err != nil || ok {
+			} else if bounds, ok := clusteredIDBounds(ctx, params.Filter); ok {
+				res, err := clusteredQuery(ctx, state, m, params, bounds)
 				return res, clusteredStage(), err
 			}
+		}
+	}
+
+	// Plan on the rewritten filter; the plan cache is keyed on the original, as
+	// planCacheClear and explain name it.
+	asked := params
+	idHint := false
+	if params != nil {
+		if filter := planningFilter(params.Filter); filter != params.Filter {
+			planned := *params
+			planned.Filter = filter
+			params = &planned
+		}
+		idHint = hintIsID(params.Hint)
+	}
+	var idBounds clusteredBounds
+	idBounded := false
+	if !naturalHint && params != nil && !params.Collated {
+		idBounds, idBounded = clusteredIDBounds(ctx, params.Filter)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
 	}
 
@@ -184,19 +206,77 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 		}
 	}
 
-	if !naturalHint && params != nil && params.Filter != nil && (params.Sort.Len() == 0 || fieldSort) &&
+	if !naturalHint && !idHint && params != nil && params.Filter != nil && (params.Sort.Len() == 0 || fieldSort) &&
 		(!params.Collated || params.Collation != nil) && !idSortedMinMaxKeyRead(params) {
 		var idxMaps []prolly.Map
 		idxInfos, idxMaps, err = resolveIndexesLocked(ctx, c, state)
 		if err != nil {
 			return nil, nil, err
 		}
+		indexFingerprinted := idxInfos
+
+		var access indexAccess
+		var accessible bool
+		trial, tried, err := sparseBoundTrial(ctx, state, m, idxInfos, idxMaps, params)
+		if err != nil {
+			return nil, nil, err
+		}
+		if tried {
+			if trial.walk != "" {
+				walk, ok, err := c.trySortWalk(ctx, state, m, params)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ok {
+					return &backends.QueryResult{Iter: walk, Sorted: true}, walkStage(idxInfos, walk.index), nil
+				}
+			}
+			access, accessible = trial.access, !trial.clustered && trial.walk == ""
+			// Leave the sort paths below only the index that won.
+			only := -1
+			if accessible && access.union == nil {
+				only = access.choice.mapIdx
+			}
+			if access.union == nil {
+				idxInfos = onlyIndex(idxInfos, only)
+			}
+		} else if access, accessible, err = chooseAccess(ctx, state, m, idxInfos, idxMaps, params.Filter, params.Hint, params.Collation, params.Fields); err != nil {
+			return nil, nil, err
+		}
+
+		if idBounded && params.Hint == nil {
+			clustered := tried && trial.clustered
+			if !tried {
+				clustered = !accessible
+				if accessible {
+					if clustered, err = clusteredScanReadsLeast(ctx, m, idBounds, idxMaps, access); err != nil {
+						return nil, nil, err
+					}
+				}
+			}
+			if clustered {
+				return c.clusteredPlan(ctx, state, m, idxInfos, idxMaps, params, idBounds)
+			}
+			if !tried {
+				entries, err := indexRangeEntries(ctx, idxMaps, access.scans()...)
+				if err != nil {
+					return nil, nil, err
+				}
+				iter, err := clusteredSortWithin(ctx, state, m, params, idBounds, entries)
+				if err != nil {
+					return nil, nil, err
+				}
+				if iter != nil {
+					return &backends.QueryResult{Iter: iter, Sorted: true}, clusteredStage(), nil
+				}
+			}
+		}
 
 		var cacheKey string
 		var cached planCacheEntry
 		var hit bool
 		if fieldSort && params.Hint == nil && len(idxInfos) > 0 {
-			cacheKey = c.planCacheKey(idxInfos, params)
+			cacheKey = c.planCacheKey(indexFingerprinted, asked)
 			cached, hit = c.db.backend.planCache.get(cacheKey)
 		}
 		if hit && cached.walkIndex != "" {
@@ -210,9 +290,7 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 					return nil, nil, err
 				}
 				if run == walkReachedTarget {
-					stage := walkStage(idxInfos, walk.index)
-					stage.subplan = loneOrPlannedPerBranch(params.Filter)
-					return &backends.QueryResult{Iter: iter, Sorted: true}, stage, nil
+					return &backends.QueryResult{Iter: iter, Sorted: true}, walkStage(idxInfos, walk.index), nil
 				}
 			} else if ok {
 				walk.Close()
@@ -241,19 +319,19 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 		}
 
 		var plan *indexLookupPlan
-		if !fieldSort {
-			iter, info, ok, err := streamIndexRanges(ctx, state, m, idxInfos, idxMaps, params)
+		switch {
+		case !accessible:
+		case fieldSort:
+			if plan, err = readAccess(ctx, state.ns, m, idxInfos, idxMaps, access, params.Hint != nil || tried, true); err != nil {
+				return nil, nil, err
+			}
+		default:
+			iter, stage, ok, err := streamAccess(ctx, state, m, idxInfos, idxMaps, params, access, params.Hint != nil || tried)
 			if err != nil {
 				return nil, nil, err
 			}
 			if ok {
-				return &backends.QueryResult{Iter: iter}, fetchStage(ixscanStage(info)), nil
-			}
-		}
-		// The stream has already sized and declined any filter without $or.
-		if fieldSort || params.Filter.Has("$or") {
-			if plan, err = planIndexLookupIn(ctx, state.ns, m, idxInfos, idxMaps, params.Filter, params.Hint, params.Collation, fieldSort); err != nil {
-				return nil, nil, err
+				return &backends.QueryResult{Iter: iter}, stage, nil
 			}
 		}
 		if plan != nil {
@@ -276,14 +354,10 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 					// as MongoDB's executionStats leave out a losing plan's
 					// trial work.
 					backends.AddKeysExamined(ctx, -plan.keys)
-					c.db.backend.planCache.put(cacheKey, newPlanCacheEntry(idxInfos, params, iter.rest.index, "", len(iter.docs)))
-					walk := walkStage(idxInfos, iter.rest.index)
-					// A lone $or is planned per branch, under SUBPLAN, even
-					// when a walk of the sort index wins.
-					walk.subplan = loneOrPlannedPerBranch(params.Filter)
-					return &backends.QueryResult{Iter: iter, Sorted: true}, walk, nil
+					c.db.backend.planCache.put(cacheKey, newPlanCacheEntry(indexFingerprinted, asked, iter.index, "", len(iter.docs)))
+					return &backends.QueryResult{Iter: iter, Sorted: true}, walkStage(idxInfos, iter.index), nil
 				case trialFilterWon:
-					c.db.backend.planCache.put(cacheKey, newPlanCacheEntry(idxInfos, params, "", plan.index, filterPlanWorks(plan, params)))
+					c.db.backend.planCache.put(cacheKey, newPlanCacheEntry(indexFingerprinted, asked, "", plan.index, filterPlanWorks(plan, params)))
 				}
 			}
 			if pos, ok := indexKeySortPosition(plan.info, params.Filter, params.Sort, params.Collation); fieldSort && !plan.union && ok {
@@ -293,13 +367,8 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 				}
 				return &backends.QueryResult{Iter: iter, Sorted: true}, fetchStage(&explainStage{stage: "SORT", input: ixscanStage(plan.info)}), nil
 			}
-			docs, err := plan.fetch(ctx, state, m, params.Fields)
-			if err != nil {
-				return nil, nil, err
-			}
-			return &backends.QueryResult{
-				Iter: newSliceIter(docs),
-			}, plan.stage(), nil
+			ids := idList(plan.ids)
+			return &backends.QueryResult{Iter: newIndexRangeIter(ctx, state, m, &ids, params.Fields)}, plan.stage(), nil
 		}
 	}
 
@@ -318,9 +387,7 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 					return nil, nil, err
 				}
 			}
-			stage := walkStage(idxInfos, iter.index)
-			stage.subplan = loneOrPlannedPerBranch(params.Filter)
-			return &backends.QueryResult{Iter: iter, Sorted: true}, stage, nil
+			return &backends.QueryResult{Iter: iter, Sorted: true}, walkStage(idxInfos, iter.index), nil
 		}
 	}
 
@@ -342,7 +409,7 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 	onlyRecordIDs := params != nil && params.OnlyRecordIDs
 
 	if !naturalHint && params != nil && !params.Collated && params.Filter != nil {
-		if idVal, ok := simpleIDEquality(params.Filter); ok && params.Filter.Len() == 1 && idVal != types.Null {
+		if idVal, ok := simpleIDEquality(asked.Filter); ok && asked.Filter.Len() == 1 && idVal != types.Null {
 			iter, err := pointLookupByID(ctx, state.ns, m, idVal, onlyRecordIDs)
 			if err == nil {
 				return &backends.QueryResult{Iter: iter}, idPointStage(), nil
@@ -354,18 +421,16 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 	// The primary map is the clustered _id index: it serves _id ranges and
 	// _id sorts.
 	if !naturalHint && params != nil && !params.Collated {
-		if idSort, _ := sortIsID(params.Sort); params.Sort.Len() == 0 || idSort {
-			res, ok, err := clusteredQuery(ctx, state, m, params)
+		if idSort, _ := sortIsID(params.Sort); idSort || idBounded && !sortIsNatural(params.Sort) {
+			res, err := clusteredQuery(ctx, state, m, params, idBounds)
 			if err != nil {
 				return nil, nil, err
 			}
-			if ok {
-				stage := collscanStage()
-				if _, ranged := clusteredIDBounds(ctx, params.Filter); ranged {
-					stage = clusteredStage()
-				}
-				return res, stage, nil
+			stage := collscanStage()
+			if idBounded {
+				stage = clusteredStage()
 			}
+			return res, stage, nil
 		}
 	}
 
@@ -706,12 +771,10 @@ type indexLookupPlan struct {
 	// union is set when ids are the union of one index scan per $or branch;
 	// info and index are then empty, and ids are not in any index order.
 	union bool
-	// branches are a union's index scans, without their ids.
-	branches []unionBranch
-	// withoutSubplan marks a union MongoDB plans without SUBPLAN: a lone
-	// branch, equalities it rewrites as an $in, or an $or beside other
-	// predicates.
-	withoutSubplan bool
+	// branches are a union's index scans, without their ids, and unionStage
+	// its stage tree.
+	branches   []unionBranch
+	unionStage *explainStage
 	// keys is the number of index entries scanned; ids holds each matched
 	// document once and, when kept, values its entry's encoded index values.
 	keys   int
@@ -730,90 +793,42 @@ func (c *collection) planIndexLookup(ctx context.Context, state *dbState, primar
 	if err != nil {
 		return nil, err
 	}
-	return planIndexLookupIn(ctx, state.ns, primary, idxInfos, idxMaps, filter, hint, queryCollation, keepValues)
+	access, ok, err := chooseAccess(ctx, state, primary, idxInfos, idxMaps, planningFilter(filter), hint, queryCollation, nil)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return readAccess(ctx, state.ns, primary, idxInfos, idxMaps, access, hint != nil, keepValues)
 }
 
-// planIndexLookupIn is planIndexLookup over already resolved indexes.
-func planIndexLookupIn(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, filter *types.Document, hint any, queryCollation *types.Document, keepValues bool) (*indexLookupPlan, error) {
-	plan, err := readIndexLookup(ctx, ns, primary, idxInfos, idxMaps, filter, hint, queryCollation, keepValues)
-	if plan != nil {
-		countKeysExamined(ctx, plan.keys)
-		counts := backends.ExaminedCountsFrom(ctx)
-		for i, branch := range plan.branches {
-			counts.AddBranchKeys(i, int64(branch.keys), int64(branch.matched))
-			if branch.residual {
-				countDocsExamined(ctx, branch.fetched)
-				counts.AddBranchDocs(i, int64(branch.fetched), int64(branch.kept))
-			}
+// readAccess reads the ids access matches, or returns nil when its ranges are
+// too wide to beat a collection scan and always is unset.
+func readAccess(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, access indexAccess, always, keepValues bool) (*indexLookupPlan, error) {
+	var plan *indexLookupPlan
+	var err error
+	if access.union != nil {
+		plan, err = readOrUnion(ctx, ns, primary, idxInfos, idxMaps, *access.union, always)
+	} else {
+		plan, err = readIndexChoice(ctx, primary, idxInfos, idxMaps, access.choice, always, keepValues)
+	}
+	if plan == nil {
+		return nil, err
+	}
+	countKeysExamined(ctx, plan.keys)
+	counts := backends.ExaminedCountsFrom(ctx)
+	for i, branch := range plan.branches {
+		counts.AddBranchKeys(i, int64(branch.keys), int64(branch.matched))
+		if branch.residual {
+			countDocsExamined(ctx, branch.fetched)
+			counts.AddBranchDocs(i, int64(branch.fetched), int64(branch.kept))
 		}
 	}
 	return plan, err
 }
 
-// readIndexLookup is planIndexLookupIn without counting the keys read.
-func readIndexLookup(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, filter *types.Document, hint any, queryCollation *types.Document, keepValues bool) (*indexLookupPlan, error) {
-	if filter == nil || filter.Len() == 0 || len(idxInfos) == 0 {
-		return nil, nil
-	}
-	if isLoneOr(filter) {
-		if hint != nil {
-			return nil, nil
-		}
-		or, ok := chooseOrScans(ctx, idxInfos, must.NotFail(filter.Get("$or")), queryCollation)
-		if !ok {
-			return nil, nil
-		}
-		return readOrUnion(ctx, ns, primary, idxInfos, idxMaps, or)
-	}
-	if hint == nil && filter.Has("$or") {
-		return readOrBesideFields(ctx, ns, primary, idxInfos, idxMaps, filter, queryCollation, keepValues)
-	}
-
-	choice, ok := chooseIndexRange(ctx, idxInfos, filter, hint, queryCollation, nil)
-	if !ok {
-		return nil, nil
-	}
-	return readIndexChoice(ctx, primary, idxInfos, idxMaps, choice, hint, keepValues)
-}
-
-// readOrBesideFields plans an $or that other predicates sit beside, on the
-// $or's union of index scans or on an index of the other predicates, whichever
-// reads fewer entries. The rest of filter is matched on the documents.
-func readOrBesideFields(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, filter, queryCollation *types.Document, keepValues bool) (*indexLookupPlan, error) {
-	beside := types.MakeDocument(filter.Len() - 1)
-	for _, k := range filter.Keys() {
-		if k != "$or" {
-			beside.Set(k, must.NotFail(filter.Get(k)))
-		}
-	}
-	choice, besideOK := chooseIndexRange(ctx, idxInfos, beside, nil, queryCollation, nil)
-	or, orOK := chooseOrScans(ctx, idxInfos, must.NotFail(filter.Get("$or")), queryCollation)
-	if !besideOK && !orOK {
-		return nil, nil
-	}
-	useOr := orOK
-	if besideOK && orOK {
-		besideEntries, err := indexRangeEntries(ctx, idxMaps, choice)
-		if err != nil {
-			return nil, err
-		}
-		orEntries, err := indexRangeEntries(ctx, idxMaps, or.scans...)
-		if err != nil {
-			return nil, err
-		}
-		useOr = orEntries < besideEntries
-	}
-	if !useOr {
-		return readIndexChoice(ctx, primary, idxInfos, idxMaps, choice, nil, keepValues)
-	}
-	or.withoutSubplan = true
-	return readOrUnion(ctx, ns, primary, idxInfos, idxMaps, or)
-}
-
 // readIndexChoice reads choice's ranges, or returns nil when they are too wide
 // to beat a collection scan.
-func readIndexChoice(ctx context.Context, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, choice indexRangeChoice, hint any, keepValues bool) (*indexLookupPlan, error) {
-	if hint != nil || idxInfos[choice.mapIdx].Sparse {
+func readIndexChoice(ctx context.Context, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, choice indexRangeChoice, always, keepValues bool) (*indexLookupPlan, error) {
+	if always || idxInfos[choice.mapIdx].Sparse {
 		return scanIndexChoice(ctx, idxInfos, idxMaps, choice, keepValues, -1)
 	}
 	var plan *indexLookupPlan
@@ -874,7 +889,10 @@ func indexRangesWithinHalf(primary prolly.Map, readsAtMost func(n int) (bool, er
 func indexRangeEntries(ctx context.Context, idxMaps []prolly.Map, choices ...indexRangeChoice) (uint64, error) {
 	var total uint64
 	for _, choice := range choices {
-		for _, r := range choice.ranges() {
+		for i, r := range choice.ranges() {
+			if i%256 == 255 && ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			n, err := idxpkg.RangeCardinality(ctx, idxMaps[choice.mapIdx], r[0], r[1])
 			if err != nil {
 				return 0, fmt.Errorf("index lookup counting range: %w", err)
@@ -948,6 +966,11 @@ func (choice indexRangeChoice) ranges() [][2][]byte {
 		return choice.pointRanges
 	}
 	return [][2][]byte{{choice.startKey, choice.stopKey}}
+}
+
+// whole reports whether choice reads its whole index.
+func (choice indexRangeChoice) whole() bool {
+	return choice.pointRanges == nil && choice.startKey == nil && choice.stopKey == nil
 }
 
 // chooseIndexRange picks the index serving filter's first indexable field and
@@ -1032,10 +1055,9 @@ func chooseIndexRange(ctx context.Context, idxInfos []backends.IndexInfo, filter
 	)
 
 	for _, k := range filter.Keys() {
-		// Top-level $-operators ($and/$or/$nor/$comment/...) make the
-		// per-field analysis below unsound  -- bail.
+		// A top-level operator only narrows what the fields beside it match.
 		if strings.HasPrefix(k, "$") {
-			return indexRangeChoice{}, false
+			continue
 		}
 		entry, ok := indexedField[k]
 		if !ok {
@@ -1129,38 +1151,13 @@ func chooseIndexRange(ctx context.Context, idxInfos []backends.IndexInfo, filter
 	return indexRangeChoice{mapIdx: chosenMapIdx, startKey: startKey, stopKey: stopKey, pointRanges: pointRanges}, true
 }
 
-// orScans are the index scans serving an $or's branches.
-type orScans struct {
-	scans          []indexRangeChoice
-	withoutSubplan bool
-}
-
-// chooseOrScans plans each $or branch on its own index, without scanning. ok
-// is false when any branch has no index plan.
-func chooseOrScans(ctx context.Context, idxInfos []backends.IndexInfo, branches any, queryCollation *types.Document) (or orScans, ok bool) {
-	flat, ok := flattenOrBranches(branches)
-	if !ok {
-		return orScans{}, false
-	}
-	choices := make([]indexRangeChoice, len(flat))
-	for i, branch := range flat {
-		if choices[i], ok = chooseIndexRange(ctx, idxInfos, branch, nil, queryCollation, nil); !ok {
-			return orScans{}, false
-		}
-	}
-	return orScans{
-		scans:          orBranchScans(idxInfos, flat, choices, collation.Parse(queryCollation).IsSimple()),
-		withoutSubplan: len(flat) == 1 || orOfEqualitiesOnOneField(flat),
-	}, true
-}
-
 // readOrUnion unions the ids or's scans match, or returns nil when their
 // ranges together hold more than half the collection.
-func readOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, or orScans) (*indexLookupPlan, error) {
+func readOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, or orScans, always bool) (*indexLookupPlan, error) {
 	scans := or.scans
 	var union *indexLookupPlan
 	var err error
-	within := anySparseIndex(idxInfos, scans)
+	within := always || anySparseIndex(idxInfos, scans)
 	if !within {
 		within, err = indexRangesWithinHalf(primary, func(n int) (bool, error) {
 			var err error
@@ -1174,7 +1171,7 @@ func readOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idx
 		union, err = unionIndexChoices(ctx, ns, primary, idxInfos, idxMaps, scans, -1)
 	}
 	if union != nil {
-		union.withoutSubplan = or.withoutSubplan
+		union.unionStage = or.stage(idxInfos)
 	}
 	return union, err
 }
@@ -1257,35 +1254,6 @@ func singlePredicate(branch *types.Document) bool {
 	return !isDoc || ops.Len() <= 1 || !strings.HasPrefix(ops.Keys()[0], "$")
 }
 
-// loneOrPlannedPerBranch reports whether filter is a lone $or that MongoDB
-// plans per branch, under SUBPLAN: one of two or more branches, other than
-// one it rewrites as an $in.
-func loneOrPlannedPerBranch(filter *types.Document) bool {
-	if filter.Len() != 1 || !filter.Has("$or") {
-		return false
-	}
-	flat, ok := flattenOrBranches(must.NotFail(filter.Get("$or")))
-	return ok && len(flat) > 1 && !orOfEqualitiesOnOneField(flat)
-}
-
-// orOfEqualitiesOnOneField reports whether every branch is a literal equality
-// on one same field, an $or MongoDB rewrites to an $in.
-func orOfEqualitiesOnOneField(flat []*types.Document) bool {
-	for _, branch := range flat {
-		if branch.Len() != 1 || branch.Keys()[0] != flat[0].Keys()[0] {
-			return false
-		}
-		v := must.NotFail(branch.Get(branch.Keys()[0]))
-		if _, isDoc := v.(*types.Document); isDoc {
-			return false
-		}
-		if _, isEq := indexEqualityValue(v); !isEq {
-			return false
-		}
-	}
-	return true
-}
-
 // unionIndexChoices reads every choice's ranges into one plan of their
 // distinct ids, or returns nil when they hold more than maxEntries entries;
 // -1 reads them all.
@@ -1337,6 +1305,11 @@ type unionBranch struct {
 func matchResidual(ctx context.Context, ns tree.NodeStore, primary prolly.Map, ids [][]byte, filter *types.Document) ([][]byte, int, error) {
 	var kept [][]byte
 	fetched := 0
+	matchers, err := backends.GetPlanMatchers()
+	if err != nil {
+		return nil, 0, err
+	}
+	matches := matchers.IndexScan(filter)
 	for _, id := range ids {
 		doc, err := readPrimaryDoc(ctx, ns, primary, id, nil)
 		if err != nil {
@@ -1346,42 +1319,11 @@ func matchResidual(ctx context.Context, ns tree.NodeStore, primary prolly.Map, i
 			continue
 		}
 		fetched++
-		if ok, err := backends.MatchPartialFilter(doc, filter); err != nil || ok {
+		if ok, err := matches(doc); err != nil || ok {
 			kept = append(kept, id)
 		}
 	}
 	return kept, fetched, nil
-}
-
-// isLoneOr reports whether filter is a single top-level $or.
-func isLoneOr(filter *types.Document) bool {
-	return filter.Len() == 1 && filter.Keys()[0] == "$or"
-}
-
-// flattenOrBranches returns the documents of an $or array, with the branches
-// of any branch that is itself a lone $or in its place.
-func flattenOrBranches(branches any) ([]*types.Document, bool) {
-	arr, ok := branches.(*types.Array)
-	if !ok || arr.Len() == 0 {
-		return nil, false
-	}
-	var flat []*types.Document
-	for i := 0; i < arr.Len(); i++ {
-		branch, ok := must.NotFail(arr.Get(i)).(*types.Document)
-		if !ok {
-			return nil, false
-		}
-		if isLoneOr(branch) {
-			nested, ok := flattenOrBranches(must.NotFail(branch.Get("$or")))
-			if !ok {
-				return nil, false
-			}
-			flat = append(flat, nested...)
-			continue
-		}
-		flat = append(flat, branch)
-	}
-	return flat, true
 }
 
 // fetch reads the plan's documents from the primary map, keeping only fields
@@ -2023,9 +1965,6 @@ type explainStage struct {
 	index backends.IndexInfo
 	// idPoint marks the _id point lookup's IXSCAN.
 	idPoint bool
-	// subplan marks the plan of a lone $or, which MongoDB plans per branch
-	// under SUBPLAN.
-	subplan bool
 	// amount is a LIMIT's limitAmount or a SKIP's skipAmount.
 	amount int64
 }
@@ -2317,7 +2256,10 @@ func (c *collection) Explain(ctx context.Context, params *backends.ExplainParams
 	var winning *explainStage
 	switch params.Command {
 	case "count", "distinct":
-		winning = buildCountOrDistinctPlan(ctx, params, idxInfos)
+		var err error
+		if winning, err = c.countOrDistinctStage(ctx, params, idxInfos); err != nil {
+			return nil, err
+		}
 	default:
 		res, scan, err := c.query(ctx, explainQueryParams(params))
 		if err != nil {
@@ -2326,11 +2268,7 @@ func (c *collection) Explain(ctx context.Context, params *backends.ExplainParams
 		res.Iter.Close()
 		winning = wrapScanPlan(params, scan, res.Sorted)
 		if params.CountOnly {
-			winning = &explainStage{stage: "GROUP", input: countingScan(params.Filter, scan)}
-		}
-		// MongoDB plans each branch of a lone $or separately, under SUBPLAN.
-		if (params.Command == "find" || params.Command == "aggregate") && scan.subplan {
-			winning = &explainStage{stage: "SUBPLAN", input: winning}
+			winning = &explainStage{stage: "GROUP", input: countingScan(planningFilter(params.Filter), scan)}
 		}
 	}
 
@@ -2397,28 +2335,12 @@ func walkStage(idxInfos []backends.IndexInfo, name string) *explainStage {
 	return fetchStage(&explainStage{stage: "IXSCAN", indexName: name})
 }
 
-// stage is the scan plan reads: its index, or an OR of a union's branches,
-// fetching each document.
+// stage is the scan plan reads, fetching each document.
 func (plan *indexLookupPlan) stage() *explainStage {
-	if !plan.union {
-		return fetchStage(ixscanStage(plan.info))
+	if plan.union {
+		return plan.unionStage
 	}
-	if len(plan.branches) == 1 {
-		fetch := fetchStage(ixscanStage(plan.branches[0].info))
-		fetch.subplan = !plan.withoutSubplan
-		return fetch
-	}
-	or := &explainStage{stage: "OR"}
-	for _, branch := range plan.branches {
-		scan := ixscanStage(branch.info)
-		if branch.residual {
-			scan = fetchStage(scan)
-		}
-		or.inputs = append(or.inputs, scan)
-	}
-	fetch := fetchStage(or)
-	fetch.subplan = !plan.withoutSubplan
-	return fetch
+	return fetchStage(ixscanStage(plan.info))
 }
 
 // indexAnswersFilter reports whether info's bounds alone decide filter, so a
@@ -2446,6 +2368,84 @@ func countingScan(filter *types.Document, scan *explainStage) *explainStage {
 		}
 	}
 	return &explainStage{stage: "COUNT_SCAN", indexName: info.Name, keyPattern: keyPatternOf(info)}
+}
+
+// countOrDistinctStage is the plan a count or distinct runs: from index keys
+// alone, or else the documents of the query for its filter.
+func (c *collection) countOrDistinctStage(ctx context.Context, asked *backends.ExplainParams, idxInfos []backends.IndexInfo) (*explainStage, error) {
+	planned := *asked
+	planned.Filter = planningFilter(asked.Filter)
+	params := &planned
+	count := params.Command == "count"
+	if filterNeverMatches(params.Filter) && !count {
+		return &explainStage{stage: "EOF"}, nil
+	}
+	if count && filterNeverMatches(params.Filter) || params.Filter.Len() == 0 && (count || !distinctFetches(params, idxInfos)) {
+		return buildCountOrDistinctPlan(ctx, params, idxInfos), nil
+	}
+	m, exists, state, err := c.getMap(ctx)
+	if err != nil || !exists {
+		return buildCountOrDistinctPlan(ctx, params, idxInfos), err
+	}
+	if count && !hintIsNatural(params.Hint) {
+		if params.Hint == nil {
+			or, _, _, ok, err := c.countingOr(ctx, state, m, params.Filter, params.Collation)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return &explainStage{stage: "COUNT", input: &explainStage{stage: "SUBPLAN", input: or.stage(idxInfos).input}}, nil
+			}
+		}
+		_, fromKeys, err := c.tryIndexedCount(backends.WithUncountedReads(ctx), state, params.Filter, params.Collation, 1, params.Hint)
+		if err != nil {
+			return nil, err
+		}
+		if fromKeys {
+			return buildCountOrDistinctPlan(ctx, params, idxInfos), nil
+		}
+	}
+	if !count && !distinctFetches(params, idxInfos) {
+		return buildCountOrDistinctPlan(ctx, params, idxInfos), nil
+	}
+	res, stage, err := c.query(backends.WithUncountedReads(ctx), &backends.QueryParams{Filter: asked.Filter, Hint: asked.Hint, Collated: asked.Collated, Collation: asked.Collation})
+	if err != nil {
+		return nil, err
+	}
+	res.Iter.Close()
+	stage = subplanned(params, stage)
+	if count {
+		stage = &explainStage{stage: "COUNT", input: stage}
+	}
+	return stage, nil
+}
+
+// subplanned puts stage under SUBPLAN when params' filter is one $or, whose
+// branches MongoDB plans apart.
+func subplanned(params *backends.ExplainParams, stage *explainStage) *explainStage {
+	if stage.stage == "EOF" || params.CountOnly || params.SBE || params.Hint != nil || !isLoneOr(planningFilter(params.Filter)) {
+		return stage
+	}
+	return &explainStage{stage: "SUBPLAN", input: stage}
+}
+
+// distinctFetches reports whether a distinct reads documents rather than the
+// keys of an index led by its key: its filter is not one condition on the key,
+// or the keys cannot decide that condition.
+func distinctFetches(params *backends.ExplainParams, idxInfos []backends.IndexInfo) bool {
+	hint := pickHintedIndex(params.Hint, idxInfos)
+	for _, idx := range idxInfos {
+		if len(idx.Key) == 0 || idx.Key[0].Field != params.DistinctKey || !indexHoldsValues(idx) || hint != "" && idx.Name != hint {
+			continue
+		}
+		if params.Filter.Len() == 0 {
+			return hintIsNatural(params.Hint)
+		}
+		if v, err := params.Filter.Get(params.DistinctKey); err == nil && params.Filter.Len() == 1 {
+			return hintIsNatural(params.Hint) || idx.Multikey || isNullEquality(v)
+		}
+	}
+	return true
 }
 
 // buildCountOrDistinctPlan composes the stage tree for a count or distinct.
@@ -2495,6 +2495,8 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 			leaf = fetchStage(ixscanStage(picked))
 		case indexPicked:
 			leaf = &explainStage{stage: "COUNT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
+		case countsMinMaxKeyBound(params, idxInfos, &picked):
+			leaf = &explainStage{stage: "COUNT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
 		default:
 			if _, ranged := clusteredIDBounds(ctx, params.Filter); ranged && !params.Collated && !hintIsNatural(params.Hint) {
 				leaf = clusteredStage()
@@ -2526,6 +2528,24 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 	return &explainStage{stage: projection, input: leaf}
 }
 
+// countsMinMaxKeyBound sets picked to the index tryIndexedCount reads for a
+// MinKey or MaxKey bound, which find reads none for.
+func countsMinMaxKeyBound(params *backends.ExplainParams, idxInfos []backends.IndexInfo, picked *backends.IndexInfo) bool {
+	if hintIsNatural(params.Hint) || params.Filter.Len() != 1 || !boundsOnlyMinMaxKey(params.Filter, params.Filter.Keys()[0]) {
+		return false
+	}
+	found := false
+	for _, idx := range idxInfos {
+		if idx.Lossy || idx.PartialFilterExpression != nil || len(idx.Key) == 0 || idx.Key[0].Field != params.Filter.Keys()[0] || !indexHoldsValues(idx) {
+			continue
+		}
+		if !found || len(idx.Key) < len(picked.Key) {
+			*picked, found = idx, true
+		}
+	}
+	return found
+}
+
 // countFetchesToMatch reports whether filter, one field's condition, needs
 // each document to decide a match: an $elemMatch, a $size, or an equality to
 // an array.
@@ -2554,6 +2574,9 @@ func countFetchesToMatch(filter *types.Document) bool {
 func wrapScanPlan(params *backends.ExplainParams, scan *explainStage, sorted bool) *explainStage {
 	if express, ok := expressStage(params, scan); ok {
 		return express
+	}
+	if scan.stage == "EOF" && (params.Command == "find" || params.Command == "aggregate") {
+		return scan
 	}
 
 	// A projection of only indexed fields is answered from the index keys:
@@ -2617,6 +2640,7 @@ func wrapScanPlan(params *backends.ExplainParams, scan *explainStage, sorted boo
 		node = &explainStage{stage: projStage, input: node}
 	}
 
+	node = subplanned(params, node)
 	switch {
 	case params.Command == "update" || params.Command == "findAndModify" && !params.Remove:
 		return &explainStage{stage: "UPDATE", input: node}
@@ -3734,7 +3758,7 @@ func (c *collection) Count(ctx context.Context, params *backends.CountParams) (*
 		return &backends.CountResult{Count: 0}, nil
 	}
 
-	if params != nil && filterNeverMatches(params.Filter) {
+	if params != nil && filterNeverMatches(planningFilter(params.Filter)) {
 		return &backends.CountResult{Count: 0, Filtered: true}, nil
 	}
 	if params != nil && !backends.HintIsNatural(params.Hint) {
@@ -3743,7 +3767,16 @@ func (c *collection) Count(ctx context.Context, params *backends.CountParams) (*
 		}
 	}
 	if params != nil && params.Filter != nil && params.Filter.Len() > 0 {
-		n, used, ferr := c.tryIndexedCount(ctx, state, params.Filter, params.Collation, params.Stop, params.Hint)
+		filter := planningFilter(params.Filter)
+		var n int64
+		var used bool
+		var ferr error
+		if params.Hint == nil {
+			n, used, ferr = c.countOr(ctx, state, m, filter, params.Collation, params.Stop)
+		}
+		if ferr == nil && !used {
+			n, used, ferr = c.tryIndexedCount(ctx, state, filter, params.Collation, params.Stop, params.Hint)
+		}
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -3834,6 +3867,11 @@ func (c *collection) tryIndexedCount(ctx context.Context, state *dbState, filter
 		}
 	}
 	if !found {
+		return 0, false, nil
+	}
+	// Several values of one document leave mongod no COUNT_SCAN, so a trial
+	// decides between the indexes.
+	if hint == nil && chosen.KeyMultikey(0) && anySparseBound(idxInfos, filter) {
 		return 0, false, nil
 	}
 	if sparseExistsCount(chosen, filter) {
@@ -4033,7 +4071,18 @@ func boundsExactForCount(v any) bool {
 			return false
 		}
 	}
-	return true
+	return boundTypesAgree(ops, "$gt", "$gte") && boundTypesAgree(ops, "$lt", "$lte")
+}
+
+// boundTypesAgree reports whether ops lacks one of two operators bounding the
+// same side or their operands encode as one type. Values of two types satisfy
+// no common range, which the bounds, taken from one of the operators, miss.
+func boundTypesAgree(ops *types.Document, op, other string) bool {
+	if !ops.Has(op) || !ops.Has(other) {
+		return true
+	}
+	a, b := idxpkg.LowerBoundInclusive(must.NotFail(ops.Get(op))), idxpkg.LowerBoundInclusive(must.NotFail(ops.Get(other)))
+	return len(a) > 0 && len(b) > 0 && a[0] == b[0]
 }
 
 // countBoundsExact reports whether every field condition of filter has
@@ -4178,7 +4227,7 @@ func filterIsIn(filter *types.Document) bool {
 
 // streamedIndexCount counts the documents ids yields, stopping once it has
 // found stop of them when stop is positive.
-func streamedIndexCount(ctx context.Context, ids *indexIDStream, stop int64) (int64, bool, error) {
+func streamedIndexCount(ctx context.Context, ids idStream, stop int64) (int64, bool, error) {
 	var n int64
 	for stop <= 0 || n < stop {
 		e, err := ids.next()

@@ -2093,7 +2093,7 @@ func wrapAggregateExecutorError(err error) error {
 		return err
 	}
 	inner := cmdErr.Err().Error()
-	if strings.Contains(inner, "PlanExecutor error during aggregation") {
+	if strings.Contains(inner, "PlanExecutor error during aggregation") || strings.HasPrefix(inner, common.PlanTrialErrorPrefix) {
 		return err
 	}
 	return handlererrors.NewCommandErrorMsg(

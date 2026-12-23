@@ -17,9 +17,7 @@ package dolt
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
-	"slices"
 	"strings"
 
 	"github.com/dolthub/dolt/go/store/prolly"
@@ -28,18 +26,28 @@ import (
 	"github.com/dolthub/dumbodb/internal/backends"
 	idxpkg "github.com/dolthub/dumbodb/internal/index"
 	"github.com/dolthub/dumbodb/internal/types"
+	"github.com/dolthub/dumbodb/internal/util/must"
 )
 
 // clusteredBounds is the primary key range [start, stop) an _id condition
-// bounds, either side open when nil. An $in is bounded by its least and
-// greatest values, and points holds its distinct keys in order.
+// bounds, either side open when nil.
 type clusteredBounds struct {
 	start, stop []byte
-	points      [][]byte
 }
 
-// clusteredIDBounds returns the bounds the _id condition of filter sets. ok is
-// false once ctx ends.
+// narrow intersects b with o.
+func (b clusteredBounds) narrow(o clusteredBounds) clusteredBounds {
+	if o.start != nil && bytes.Compare(o.start, b.start) > 0 {
+		b.start = o.start
+	}
+	if o.stop != nil && (b.stop == nil || bytes.Compare(o.stop, b.stop) < 0) {
+		b.stop = o.stop
+	}
+	return b
+}
+
+// clusteredIDBounds returns the bounds the _id condition of filter sets, from
+// the operators that set any. ok is false when none does or once ctx ends.
 func clusteredIDBounds(ctx context.Context, filter *types.Document) (bounds clusteredBounds, ok bool) {
 	if filter == nil {
 		return clusteredBounds{}, false
@@ -60,29 +68,45 @@ func clusteredIDBounds(ctx context.Context, filter *types.Document) (bounds clus
 		v, _ = ops.Get("$eq")
 	}
 	if v == types.Null {
-		// Starts at undefined, which sorts just before null, so the
-		// downstream filter decides whether null matches it.
-		return clusteredBounds{start: idxpkg.EncodeValue(types.Undefined), stop: keySuccessor(idxpkg.EncodeValue(types.Null))}, true
+		return nullIDBounds(), true
 	}
-	if !isDoc {
+	if !isDoc || !isOperatorDoc(ops) {
 		return clusteredBounds{}, false
 	}
-	if in, err := ops.Get("$in"); err == nil && ops.Len() == 1 {
-		return clusteredInBounds(ctx, in)
+	comparisons := types.MakeDocument(ops.Len())
+	for _, op := range ops.Keys() {
+		operand := must.NotFail(ops.Get(op))
+		switch op {
+		case "$in":
+			in, bounded := clusteredInBounds(ctx, operand)
+			if ctx.Err() != nil {
+				return clusteredBounds{}, false
+			}
+			if bounded {
+				bounds, ok = bounds.narrow(in), true
+			}
+		case "$eq", "$gt", "$gte", "$lt", "$lte":
+			comparisons.Set(op, operand)
+		}
 	}
-	start, stop, ok := indexBoundsForFilterValue(v)
-	if !ok {
-		return clusteredBounds{}, false
+	if start, stop, bounded := indexBoundsForFilterValue(comparisons); bounded {
+		bounds, ok = bounds.narrow(clusteredBounds{start: idxpkg.ValueBound(start), stop: idxpkg.ValueBound(stop)}), true
 	}
-	return clusteredBounds{start: idxpkg.ValueBound(start), stop: idxpkg.ValueBound(stop)}, true
+	return bounds, ok
 }
 
+// nullIDBounds starts at undefined, which sorts just before null, so the
+// downstream filter decides whether null matches it.
+func nullIDBounds() clusteredBounds {
+	return clusteredBounds{start: idxpkg.EncodeValue(types.Undefined), stop: keySuccessor(idxpkg.EncodeValue(types.Null))}
+}
+
+// clusteredInBounds spans the least to the greatest of an $in's values.
 func clusteredInBounds(ctx context.Context, in any) (bounds clusteredBounds, ok bool) {
 	arr, isArr := in.(*types.Array)
 	if !isArr || arr.Len() == 0 {
 		return clusteredBounds{}, false
 	}
-	points := make([][]byte, 0, arr.Len())
 	for i := 0; i < arr.Len(); i++ {
 		// Encoding a small Decimal128 can take hundreds of microseconds, so a
 		// large $in checks for maxTimeMS and disconnects as it goes.
@@ -93,40 +117,30 @@ func clusteredInBounds(ctx context.Context, in any) (bounds clusteredBounds, ok 
 		if err != nil {
 			return clusteredBounds{}, false
 		}
+		var value clusteredBounds
 		switch v.(type) {
-		case nil, types.NullType, *types.Array, types.Regex:
+		case nil, types.NullType:
+			value = nullIDBounds()
+		case *types.Array, types.Regex:
 			return clusteredBounds{}, false
+		default:
+			if doc, isDoc := v.(*types.Document); isDoc && doc.Len() > 0 && strings.HasPrefix(doc.Keys()[0], "$") {
+				return clusteredBounds{}, false
+			}
+			key, err := primaryKey(v)
+			if err != nil {
+				return clusteredBounds{}, false
+			}
+			value = clusteredBounds{start: key, stop: keySuccessor(key)}
 		}
-		if doc, isDoc := v.(*types.Document); isDoc && doc.Len() > 0 && strings.HasPrefix(doc.Keys()[0], "$") {
-			return clusteredBounds{}, false
+		if i == 0 || bytes.Compare(value.start, bounds.start) < 0 {
+			bounds.start = value.start
 		}
-		key, err := primaryKey(v)
-		if err != nil {
-			return clusteredBounds{}, false
+		if i == 0 || bytes.Compare(value.stop, bounds.stop) > 0 {
+			bounds.stop = value.stop
 		}
-		points = append(points, key)
 	}
-	slices.SortFunc(points, bytes.Compare)
-	points = slices.CompactFunc(points, bytes.Equal)
-	return clusteredBounds{start: points[0], stop: keySuccessor(points[len(points)-1]), points: points}, true
-}
-
-// maxScannedPerPoint is how many documents per $in value a clustered scan may
-// span before seeking each value reads less. Reading a few neighbors in
-// sequence costs no more than a seek, and is what MongoDB does.
-const maxScannedPerPoint = 3
-
-// seeksPoints reports whether b's points are too sparse in m to read by
-// scanning the range they span.
-func (b clusteredBounds) seeksPoints(ctx context.Context, m prolly.Map) (bool, error) {
-	if len(b.points) < 2 {
-		return false, nil
-	}
-	spanned, err := idxpkg.RangeCardinality(ctx, m, b.start, b.stop)
-	if err != nil {
-		return false, fmt.Errorf("clustered scan counting range: %w", err)
-	}
-	return spanned > maxScannedPerPoint*uint64(len(b.points)), nil
+	return bounds, true
 }
 
 // keySuccessor is the least key past key; value encodings are prefix-free.
@@ -144,22 +158,12 @@ func sortIsID(sort *types.Document) (isID, descending bool) {
 
 // clusteredScan reads the primary map over bounds in key order, or reverse key
 // order. Like MongoDB's clustered scan, it counts the document past the far
-// bound as examined, unless it seeks each of sparse points.
+// bound as examined.
 func clusteredScan(ctx context.Context, state *dbState, m prolly.Map, bounds clusteredBounds, reverse bool, params *backends.QueryParams) (types.DocumentsIterator, error) {
 	start, stop := bounds.start, bounds.stop
-	seeks, err := bounds.seeksPoints(ctx, m)
-	if err != nil {
-		return nil, err
-	}
 	var iter prolly.MapIter
-	if seeks {
-		points := bounds.points
-		if reverse {
-			points = slices.Clone(points)
-			slices.Reverse(points)
-		}
-		iter = &pointKeyIter{m: m, points: points}
-	} else if reverse {
+	var err error
+	if reverse {
 		iter, err = newReverseKeyIter(ctx, m, stop)
 	} else {
 		var ok bool
@@ -178,7 +182,6 @@ func clusteredScan(ctx context.Context, state *dbState, m prolly.Map, bounds clu
 	mi.fields = params.Fields
 	mi.lazy = params.LazyDocuments && params.Fields == nil
 	switch {
-	case seeks:
 	case reverse && start != nil:
 		mi.outside = func(key []byte) bool { return bytes.Compare(key, start) < 0 }
 	case !reverse && stop != nil:
@@ -188,35 +191,6 @@ func clusteredScan(ctx context.Context, state *dbState, m prolly.Map, bounds clu
 		mi.release = state.backend.backgroundRP.pinRoot(state.name, m.HashOf())
 	}
 	return mi, nil
-}
-
-// pointKeyIter reads the entries of m at points, in their order.
-type pointKeyIter struct {
-	m      prolly.Map
-	points [][]byte
-}
-
-func (it *pointKeyIter) Next(ctx context.Context) (key, value val.Tuple, err error) {
-	for len(it.points) > 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		tup, err := buildKey(it.points[0])
-		if err != nil {
-			return nil, nil, err
-		}
-		it.points = it.points[1:]
-		if err := it.m.Get(ctx, tup, func(k, v val.Tuple) error {
-			key, value = k, v
-			return nil
-		}); err != nil {
-			return nil, nil, err
-		}
-		if value != nil {
-			return key, value, nil
-		}
-	}
-	return nil, nil, io.EOF
 }
 
 // reverseKeyIter reads a map's entries before stop, or all of them when stop
@@ -277,20 +251,97 @@ func (it *reverseKeyIter) Next(ctx context.Context) (val.Tuple, val.Tuple, error
 	return last[0], last[1], nil
 }
 
-// clusteredQuery reads the primary map over the _ids params.Filter
-// bounds, in the order of an _id sort. ok is false when params has neither.
-func clusteredQuery(ctx context.Context, state *dbState, m prolly.Map, params *backends.QueryParams) (*backends.QueryResult, bool, error) {
+// clusteredQuery reads the primary map over bounds, in the order of an _id
+// sort.
+func clusteredQuery(ctx context.Context, state *dbState, m prolly.Map, params *backends.QueryParams, bounds clusteredBounds) (*backends.QueryResult, error) {
 	idSort, descending := sortIsID(params.Sort)
-	bounds, ranged := clusteredIDBounds(ctx, params.Filter)
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	if !ranged && !idSort {
-		return nil, false, nil
-	}
 	iter, err := clusteredScan(ctx, state, m, bounds, descending, params)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return &backends.QueryResult{Iter: iter, Sorted: idSort}, true, nil
+	return &backends.QueryResult{Iter: iter, Sorted: idSort}, nil
+}
+
+// clusteredPlan reads the primary map over bounds, unless a limited sort is
+// met by reading an index in its order over fewer documents than bounds hold.
+func (c *collection) clusteredPlan(ctx context.Context, state *dbState, m prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, params *backends.QueryParams, bounds clusteredBounds) (*backends.QueryResult, *explainStage, error) { //nolint:lll // for readability
+	if idSort, _ := sortIsID(params.Sort); params.Sort.Len() > 0 && !idSort && params.LimitHint > 0 {
+		docs, err := idxpkg.RangeCardinality(ctx, m, bounds.start, bounds.stop)
+		if err != nil {
+			return nil, nil, err
+		}
+		var stage *explainStage
+		iter, err := sortedWithin(ctx, params, docs, func() (iter types.DocumentsIterator, err error) {
+			iter, stage, err = c.sortedByIndex(ctx, state, m, idxInfos, idxMaps, params)
+			return iter, err
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if iter != nil {
+			return &backends.QueryResult{Iter: iter, Sorted: true}, stage, nil
+		}
+	}
+	res, err := clusteredQuery(ctx, state, m, params, bounds)
+	return res, clusteredStage(), err
+}
+
+// clusteredSortWithin reads bounds in the order of params' _id sort, or
+// returns nil when a limit is not met within entries documents, those a plan
+// that sorts would read.
+func clusteredSortWithin(ctx context.Context, state *dbState, m prolly.Map, params *backends.QueryParams, bounds clusteredBounds, entries uint64) (types.DocumentsIterator, error) { //nolint:lll // for readability
+	idSort, descending := sortIsID(params.Sort)
+	if !idSort || params.LimitHint <= 0 {
+		return nil, nil
+	}
+	return sortedWithin(ctx, params, entries, func() (types.DocumentsIterator, error) {
+		return clusteredScan(ctx, state, m, bounds, descending, params)
+	})
+}
+
+// sortedWithin opens a plan in sort order and returns it once it has met
+// params' limit by reading at most maxDocs documents, or nil when it does not.
+// As in MongoDB, a losing plan's reads are not the operation's.
+func sortedWithin(ctx context.Context, params *backends.QueryParams, maxDocs uint64, open func() (types.DocumentsIterator, error)) (types.DocumentsIterator, error) {
+	examined := backends.ExaminedCountsFrom(ctx)
+	keysBefore, docsBefore := examinedSoFar(examined)
+	iter, err := open()
+	if err != nil || iter == nil {
+		return nil, err
+	}
+	sorted, run, err := runWalkWithin(iter, params, int(maxDocs))
+	if err != nil {
+		return nil, err
+	}
+	if run == walkReachedTarget {
+		return sorted, nil
+	}
+	keysAfter, docsAfter := examinedSoFar(examined)
+	examined.AddKeys(int(keysBefore - keysAfter))
+	examined.AddDocs(int(docsBefore - docsAfter))
+	examined.ResetEntries()
+	return nil, nil
+}
+
+func examinedSoFar(counts *backends.ExaminedCounts) (keys, docs int64) {
+	if counts == nil {
+		return 0, 0
+	}
+	return counts.Keys(), counts.Docs()
+}
+
+// sortedByIndex returns an iterator reading an index in params' sort order,
+// over the filter's range of it when that is in order, or nil when none can.
+func (c *collection) sortedByIndex(ctx context.Context, state *dbState, m prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, params *backends.QueryParams) (types.DocumentsIterator, *explainStage, error) { //nolint:lll // for readability
+	if iter, info, ok, err := tryStreamSortedRange(ctx, state, m, idxInfos, idxMaps, params); err != nil || ok {
+		if err != nil {
+			return nil, nil, err
+		}
+		return iter, fetchStage(ixscanStage(info)), nil
+	}
+	walk, ok, err := c.trySortWalk(ctx, state, m, params)
+	if err != nil || !ok {
+		return nil, nil, err
+	}
+	return walk, walkStage(idxInfos, walk.index), nil
 }

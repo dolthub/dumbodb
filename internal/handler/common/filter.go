@@ -108,6 +108,11 @@ type FilterContext struct {
 	exprs        map[*types.Document]operators.Operator
 	// inElements holds the $in and $nin document elements already checked.
 	inElements map[*types.Document]struct{}
+	// definedArrays holds the operand arrays found to hold no undefined.
+	definedArrays map[*types.Array]struct{}
+	// inLookups holds the lookup of each long $in and $nin list met, nil once
+	// met.
+	inLookups map[*types.Array]*inLookup
 	// elementDepth counts the array elements being filtered as documents.
 	elementDepth int
 	// indexedArrays are the arrays the current path reaches through a
@@ -1185,7 +1190,7 @@ func filterFieldOperators(doc *types.Document, filterKey, filterSuffix string, e
 			continue
 		}
 
-		if err := checkUndefinedOperand(exprKey, exprValue); err != nil {
+		if err := fc.checkUndefinedOperand(exprKey, exprValue); err != nil {
 			return false, err
 		}
 
@@ -1352,34 +1357,9 @@ func filterFieldOperators(doc *types.Document, filterKey, filterSuffix string, e
 				)
 			}
 
-			var found bool
-			for i := 0; i < arr.Len(); i++ {
-				if found {
-					break
-				}
-
-				switch arrValue := must.NotFail(arr.Get(i)).(type) {
-				case *types.Document:
-					if err := fc.checkInElement(arrValue, exprKey); err != nil {
-						return false, err
-					}
-
-					if equalsOrHasElement(fieldValue, arrValue, fc.cmp) {
-						found = true
-					}
-				case types.Regex:
-					match, err := filterFieldRegex(fieldValue, arrValue)
-					switch {
-					case err != nil:
-						return false, err
-					case match:
-						found = true
-					}
-				default:
-					if equalsOrHasElement(fieldValue, arrValue, fc.cmp) {
-						found = true
-					}
-				}
+			found, err := fc.matchesIn(fieldValue, arr, exprKey)
+			if err != nil {
+				return false, err
 			}
 
 			if !found {
@@ -1397,34 +1377,9 @@ func filterFieldOperators(doc *types.Document, filterKey, filterSuffix string, e
 				)
 			}
 
-			var found bool
-			for i := 0; i < arr.Len(); i++ {
-				if found {
-					break
-				}
-
-				switch arrValue := must.NotFail(arr.Get(i)).(type) {
-				case *types.Document:
-					if err := fc.checkInElement(arrValue, exprKey); err != nil {
-						return false, err
-					}
-
-					if equalsOrHasElement(fieldValue, arrValue, fc.cmp) {
-						found = true
-					}
-				case types.Regex:
-					match, err := filterFieldRegex(fieldValue, arrValue)
-					switch {
-					case err != nil:
-						return false, err
-					case match:
-						found = true
-					}
-				default:
-					if equalsOrHasElement(fieldValue, arrValue, fc.cmp) {
-						found = true
-					}
-				}
+			found, err := fc.matchesIn(fieldValue, arr, exprKey)
+			if err != nil {
+				return false, err
 			}
 
 			if found {
@@ -2374,7 +2329,7 @@ func filterFieldExprExists(fieldExist bool, exprValue any) (bool, error) {
 // checkUndefinedOperand returns the error MongoDB gives for undefined as the
 // operand of a comparison operator, or as an element of $in, $nin or $all,
 // including inside $not and an operator-form $elemMatch.
-func checkUndefinedOperand(op string, operand any) error {
+func (fc *FilterContext) checkUndefinedOperand(op string, operand any) error {
 	switch op {
 	case "$not", "$elemMatch":
 		inner, ok := operand.(*types.Document)
@@ -2385,7 +2340,7 @@ func checkUndefinedOperand(op string, operand any) error {
 			if !strings.HasPrefix(k, "$") {
 				continue
 			}
-			if err := checkUndefinedOperand(k, must.NotFail(inner.Get(k))); err != nil {
+			if err := fc.checkUndefinedOperand(k, must.NotFail(inner.Get(k))); err != nil {
 				return err
 			}
 		}
@@ -2395,7 +2350,7 @@ func checkUndefinedOperand(op string, operand any) error {
 		}
 	case "$in", "$nin", "$all":
 		arr, ok := operand.(*types.Array)
-		if !ok || !arrayHasUndefined(arr) {
+		if !ok || !fc.arrayHasUndefined(arr) {
 			return nil
 		}
 		if op == "$all" {
@@ -2406,12 +2361,19 @@ func checkUndefinedOperand(op string, operand any) error {
 	return nil
 }
 
-func arrayHasUndefined(arr *types.Array) bool {
+func (fc *FilterContext) arrayHasUndefined(arr *types.Array) bool {
+	if _, ok := fc.definedArrays[arr]; ok {
+		return false
+	}
 	for i := 0; i < arr.Len(); i++ {
 		if must.NotFail(arr.Get(i)) == types.Undefined {
 			return true
 		}
 	}
+	if fc.definedArrays == nil {
+		fc.definedArrays = map[*types.Array]struct{}{}
+	}
+	fc.definedArrays[arr] = struct{}{}
 	return false
 }
 
