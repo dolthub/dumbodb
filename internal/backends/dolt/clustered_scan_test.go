@@ -47,6 +47,9 @@ func TestClusteredScan(t *testing.T) {
 		{"range past the end", backends.QueryParams{Filter: doc("_id", doc("$gte", "a"))}, "CLUSTERED_IXSCAN", nil, 0, false},
 		{"range descending", backends.QueryParams{Filter: doc("_id", doc("$gt", int32(10), "$lte", int32(12))), Sort: doc("_id", int32(-1))}, "CLUSTERED_IXSCAN", []int32{12, 11}, 3, true},
 		{"in", backends.QueryParams{Filter: doc("_id", in(int32(5), int32(3), int32(7)))}, "CLUSTERED_IXSCAN", []int32{3, 4, 5, 6, 7}, 6, false},
+		{"sparse in", backends.QueryParams{Filter: doc("_id", in(int32(290), int32(3), int64(3), int32(999), 150.0))}, "CLUSTERED_IXSCAN", []int32{3, 150, 290}, 3, false},
+		{"sparse in descending", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(290), int32(150))), Sort: doc("_id", int32(-1))}, "CLUSTERED_IXSCAN", []int32{290, 150, 3}, 3, true},
+		{"sparse in beside another field", backends.QueryParams{Filter: doc("_id", in(int32(3), int32(290)), "z", doc("$exists", false))}, "CLUSTERED_IXSCAN", []int32{3, 290}, 2, false},
 		{"point beside another field", backends.QueryParams{Filter: doc("_id", int32(5), "k", int32(5))}, "CLUSTERED_IXSCAN", []int32{5}, 2, false},
 		{"sort", backends.QueryParams{Sort: doc("_id", int32(-1)), Limit: 3}, "COLLSCAN", []int32{300, 299, 298}, 3, true},
 	} {
@@ -112,9 +115,9 @@ func TestClusteredInEmptyFieldName(t *testing.T) {
 	}
 }
 
-// TestClusteredInRangeStopsWhenCanceled: encoding a small Decimal128 is slow at
+// TestClusteredInBoundsStopsWhenCanceled: encoding a small Decimal128 is slow at
 // extreme exponents, so a large _id $in stops once its context ends.
-func TestClusteredInRangeStopsWhenCanceled(t *testing.T) {
+func TestClusteredInBoundsStopsWhenCanceled(t *testing.T) {
 	d, err := primitive.ParseDecimal128("1.234567890123456789012345678901234E-6065")
 	if err != nil {
 		t.Fatal(err)
@@ -127,8 +130,8 @@ func TestClusteredInRangeStopsWhenCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
-	if _, _, ok := clusteredInRange(ctx, must.NotFail(types.NewArray(values...))); ok {
-		t.Fatal("a canceled $in range was built")
+	if _, ok := clusteredInBounds(ctx, must.NotFail(types.NewArray(values...))); ok {
+		t.Fatal("a canceled $in's bounds were built")
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("a canceled $in of %d values took %v", len(values), elapsed)

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"time"
 
 	"github.com/FerretDB/wire"
 
@@ -654,7 +655,9 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 		if sbe.runsInSBE() {
 			runCtx = backends.WithSBEScan(runCtx)
 		}
+		started := time.Now()
 		run := h.runExplained(runCtx, coll, params, qp, viaView)
+		elapsed := time.Since(started)
 		// A counting GROUP returns one document, the count.
 		if qp.CountOnly || (viaView && params.CommandName == "count") {
 			run.returned = min(run.returned, 1)
@@ -664,7 +667,7 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 		executionStats := must.NotFail(types.NewDocument(
 			"executionSuccess", true,
 			"nReturned", run.returned,
-			"executionTimeMillis", int64(0),
+			"executionTimeMillis", elapsed.Milliseconds(),
 			"totalKeysExamined", int32(run.keys),
 			"totalDocsExamined", examinedDocs(winningPlanDoc, run),
 			"executionStages", executionStages,

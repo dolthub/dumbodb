@@ -361,7 +361,7 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 			}
 			if ok {
 				stage := collscanStage()
-				if _, _, ranged := clusteredIDRange(ctx, params.Filter); ranged {
+				if _, ranged := clusteredIDBounds(ctx, params.Filter); ranged {
 					stage = clusteredStage()
 				}
 				return res, stage, nil
@@ -709,7 +709,8 @@ type indexLookupPlan struct {
 	// branches are a union's index scans, without their ids.
 	branches []unionBranch
 	// withoutSubplan marks a union MongoDB plans without SUBPLAN: a lone
-	// branch, or equalities it rewrites as an $in.
+	// branch, equalities it rewrites as an $in, or an $or beside other
+	// predicates.
 	withoutSubplan bool
 	// keys is the number of index entries scanned; ids holds each matched
 	// document once and, when kept, values its entry's encoded index values.
@@ -758,13 +759,60 @@ func readIndexLookup(ctx context.Context, ns tree.NodeStore, primary prolly.Map,
 		if hint != nil {
 			return nil, nil
 		}
-		return planOrUnion(ctx, ns, primary, idxInfos, idxMaps, must.NotFail(filter.Get("$or")), queryCollation)
+		or, ok := chooseOrScans(ctx, idxInfos, must.NotFail(filter.Get("$or")), queryCollation)
+		if !ok {
+			return nil, nil
+		}
+		return readOrUnion(ctx, ns, primary, idxInfos, idxMaps, or)
+	}
+	if hint == nil && filter.Has("$or") {
+		return readOrBesideFields(ctx, ns, primary, idxInfos, idxMaps, filter, queryCollation, keepValues)
 	}
 
 	choice, ok := chooseIndexRange(ctx, idxInfos, filter, hint, queryCollation, nil)
 	if !ok {
 		return nil, nil
 	}
+	return readIndexChoice(ctx, primary, idxInfos, idxMaps, choice, hint, keepValues)
+}
+
+// readOrBesideFields plans an $or that other predicates sit beside, on the
+// $or's union of index scans or on an index of the other predicates, whichever
+// reads fewer entries. The rest of filter is matched on the documents.
+func readOrBesideFields(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, filter, queryCollation *types.Document, keepValues bool) (*indexLookupPlan, error) {
+	beside := types.MakeDocument(filter.Len() - 1)
+	for _, k := range filter.Keys() {
+		if k != "$or" {
+			beside.Set(k, must.NotFail(filter.Get(k)))
+		}
+	}
+	choice, besideOK := chooseIndexRange(ctx, idxInfos, beside, nil, queryCollation, nil)
+	or, orOK := chooseOrScans(ctx, idxInfos, must.NotFail(filter.Get("$or")), queryCollation)
+	if !besideOK && !orOK {
+		return nil, nil
+	}
+	useOr := orOK
+	if besideOK && orOK {
+		besideEntries, err := indexRangeEntries(ctx, idxMaps, choice)
+		if err != nil {
+			return nil, err
+		}
+		orEntries, err := indexRangeEntries(ctx, idxMaps, or.scans...)
+		if err != nil {
+			return nil, err
+		}
+		useOr = orEntries < besideEntries
+	}
+	if !useOr {
+		return readIndexChoice(ctx, primary, idxInfos, idxMaps, choice, nil, keepValues)
+	}
+	or.withoutSubplan = true
+	return readOrUnion(ctx, ns, primary, idxInfos, idxMaps, or)
+}
+
+// readIndexChoice reads choice's ranges, or returns nil when they are too wide
+// to beat a collection scan.
+func readIndexChoice(ctx context.Context, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, choice indexRangeChoice, hint any, keepValues bool) (*indexLookupPlan, error) {
 	if hint != nil || idxInfos[choice.mapIdx].Sparse {
 		return scanIndexChoice(ctx, idxInfos, idxMaps, choice, keepValues, -1)
 	}
@@ -1081,21 +1129,35 @@ func chooseIndexRange(ctx context.Context, idxInfos []backends.IndexInfo, filter
 	return indexRangeChoice{mapIdx: chosenMapIdx, startKey: startKey, stopKey: stopKey, pointRanges: pointRanges}, true
 }
 
-// planOrUnion plans each $or branch on its own index and unions the matched
-// ids, or returns nil when any branch has no index plan or the branches'
-// ranges together hold more than half the collection.
-func planOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, branches any, queryCollation *types.Document) (*indexLookupPlan, error) {
+// orScans are the index scans serving an $or's branches.
+type orScans struct {
+	scans          []indexRangeChoice
+	withoutSubplan bool
+}
+
+// chooseOrScans plans each $or branch on its own index, without scanning. ok
+// is false when any branch has no index plan.
+func chooseOrScans(ctx context.Context, idxInfos []backends.IndexInfo, branches any, queryCollation *types.Document) (or orScans, ok bool) {
 	flat, ok := flattenOrBranches(branches)
 	if !ok {
-		return nil, nil
+		return orScans{}, false
 	}
 	choices := make([]indexRangeChoice, len(flat))
 	for i, branch := range flat {
 		if choices[i], ok = chooseIndexRange(ctx, idxInfos, branch, nil, queryCollation, nil); !ok {
-			return nil, nil
+			return orScans{}, false
 		}
 	}
-	scans := orBranchScans(idxInfos, flat, choices, collation.Parse(queryCollation).IsSimple())
+	return orScans{
+		scans:          orBranchScans(idxInfos, flat, choices, collation.Parse(queryCollation).IsSimple()),
+		withoutSubplan: len(flat) == 1 || orOfEqualitiesOnOneField(flat),
+	}, true
+}
+
+// readOrUnion unions the ids or's scans match, or returns nil when their
+// ranges together hold more than half the collection.
+func readOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, or orScans) (*indexLookupPlan, error) {
+	scans := or.scans
 	var union *indexLookupPlan
 	var err error
 	within := anySparseIndex(idxInfos, scans)
@@ -1112,7 +1174,7 @@ func planOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idx
 		union, err = unionIndexChoices(ctx, ns, primary, idxInfos, idxMaps, scans, -1)
 	}
 	if union != nil {
-		union.withoutSubplan = len(flat) == 1 || orOfEqualitiesOnOneField(flat)
+		union.withoutSubplan = or.withoutSubplan
 	}
 	return union, err
 }
@@ -2355,7 +2417,7 @@ func (plan *indexLookupPlan) stage() *explainStage {
 		or.inputs = append(or.inputs, scan)
 	}
 	fetch := fetchStage(or)
-	fetch.subplan = true
+	fetch.subplan = !plan.withoutSubplan
 	return fetch
 }
 
@@ -2434,7 +2496,7 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 		case indexPicked:
 			leaf = &explainStage{stage: "COUNT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
 		default:
-			if _, _, ranged := clusteredIDRange(ctx, params.Filter); ranged && !params.Collated && !hintIsNatural(params.Hint) {
+			if _, ranged := clusteredIDBounds(ctx, params.Filter); ranged && !params.Collated && !hintIsNatural(params.Hint) {
 				leaf = clusteredStage()
 			}
 		}
