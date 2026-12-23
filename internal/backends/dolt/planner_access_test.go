@@ -16,6 +16,7 @@ package dolt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -274,6 +275,17 @@ func TestCountOr(t *testing.T) {
 	}
 }
 
+// winningStages returns the stage names of res's plan, outermost first.
+func winningStages(res *backends.ExplainResult) string {
+	var stages []string
+	for wp, _ := must.NotFail(res.QueryPlanner.Get("winningPlan")).(*types.Document); wp != nil; {
+		stages = append(stages, must.NotFail(wp.Get("stage")).(string))
+		next, _ := wp.Get("inputStage")
+		wp, _ = next.(*types.Document)
+	}
+	return strings.Join(stages, " > ")
+}
+
 // TestExplainCountDistinctPlans checks both report the plan they run.
 func TestExplainCountDistinctPlans(t *testing.T) {
 	c := newOrScanCollection(t)
@@ -289,7 +301,7 @@ func TestExplainCountDistinctPlans(t *testing.T) {
 		{"$or without an index", testDoc("$or", testArray(testDoc("k", int32(1)), testDoc("z", int32(1)))), "COUNT > SUBPLAN > COLLSCAN", "SUBPLAN > COLLSCAN"},
 		{"_id range beside a field", testDoc("_id", few, "k", testDoc("$gt", int32(5))), "COUNT > CLUSTERED_IXSCAN", "CLUSTERED_IXSCAN"},
 		{"key in $and", testDoc("$and", testArray(testDoc("k", int32(1)))), "COUNT > COUNT_SCAN", "PROJECTION_COVERED > DISTINCT_SCAN"},
-		{"another indexed field", testDoc("q", int32(1)), "COUNT > COUNT_SCAN", "FETCH > IXSCAN"},
+		{"another indexed field", testDoc("q", int32(1)), "COUNT > COUNT_SCAN", "PROJECTION_COVERED > DISTINCT_SCAN"},
 		{"nothing", testDoc("k", testDoc("$in", testArray())), "COUNT > EOF", "EOF"},
 	} {
 		for command, want := range map[string]string{"count": tc.count, "distinct": tc.distinct} {
@@ -298,14 +310,198 @@ func TestExplainCountDistinctPlans(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var got []string
-				for wp, _ := must.NotFail(res.QueryPlanner.Get("winningPlan")).(*types.Document); wp != nil; {
-					got = append(got, must.NotFail(wp.Get("stage")).(string))
-					next, _ := wp.Get("inputStage")
-					wp, _ = next.(*types.Document)
+				if got := winningStages(res); got != want {
+					t.Errorf("plan %s, want %s", got, want)
 				}
-				if strings.Join(got, " > ") != want {
-					t.Errorf("plan %s, want %s", strings.Join(got, " > "), want)
+			})
+		}
+	}
+}
+
+// TestExplainDistinctCompoundIndex checks a distinct whose key follows others
+// in an index explains the scan of that index's keys.
+func TestExplainDistinctCompoundIndex(t *testing.T) {
+	b, coll := newDottedPathTestBackend(t, backends.IndexInfo{Name: "a_e", Key: []backends.IndexKeyPair{{Field: "a"}, {Field: "e"}}})
+	ctx := context.Background()
+	if _, err := coll.DeleteAll(ctx, &backends.DeleteAllParams{IDs: allIDs(t, coll)}); err != nil {
+		t.Fatal(err)
+	}
+	var docs []*types.Document
+	for i := range int32(60) {
+		docs = append(docs, testDoc("_id", i, "a", i%6, "e", i%4, "f", i%5))
+	}
+	if _, err := coll.InsertAll(ctx, &backends.InsertAllParams{Docs: docs}); err != nil {
+		t.Fatal(err)
+	}
+	c := &collection{db: &database{backend: b, name: "idxdb", rootish: defaultBranch}, name: "tests"}
+	for _, tc := range []struct {
+		name, key, want string
+		filter          *types.Document
+	}{
+		{"after an equality", "e", "PROJECTION_COVERED > DISTINCT_SCAN", testDoc("a", int32(1))},
+		{"after a range", "e", "PROJECTION_COVERED > DISTINCT_SCAN", testDoc("a", testDoc("$gt", int32(3)))},
+		{"every key filtered", "e", "PROJECTION_COVERED > DISTINCT_SCAN", testDoc("a", int32(1), "e", testDoc("$gt", int32(0)))},
+		{"leading key", "a", "PROJECTION_COVERED > DISTINCT_SCAN", testDoc("a", int32(1), "e", int32(1))},
+		{"filter outside the index", "e", "FETCH > IXSCAN", testDoc("a", int32(1), "f", int32(1))},
+		{"key outside the index", "f", "FETCH > IXSCAN", testDoc("a", int32(1))},
+		{"null equality", "e", "FETCH > IXSCAN", testDoc("a", int32(1), "e", types.Null)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := c.Explain(ctx, &backends.ExplainParams{Command: "distinct", Filter: tc.filter, DistinctKey: tc.key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := winningStages(res); got != tc.want {
+				t.Errorf("plan %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestMinMaxKeyBesideEquality checks a bound every value meets leaves an
+// equality its matches.
+func TestMinMaxKeyBesideEquality(t *testing.T) {
+	c := newOrScanCollection(t) // _id = k = q = 1..300
+	two := testDoc("$eq", int32(2))
+	for _, tc := range []struct {
+		op      string
+		operand any
+		matches bool
+	}{
+		{"$gt", types.MinKey, true},
+		{"$gte", types.MinKey, true},
+		{"$lt", types.MinKey, false},
+		{"$lte", types.MinKey, false},
+		{"$gt", types.MaxKey, false},
+		{"$gte", types.MaxKey, false},
+		{"$lt", types.MaxKey, true},
+		{"$lte", types.MaxKey, true},
+	} {
+		bound := testDoc(tc.op, tc.operand)
+		for form, filter := range map[string]*types.Document{
+			"one document":  testDoc("k", testDoc(tc.op, tc.operand, "$eq", int32(2))),
+			"$and":          testDoc("$and", testArray(testDoc("k", bound), testDoc("k", int32(2)))),
+			"one-branch or": testDoc("k", two, "$or", testArray(testDoc("k", bound))),
+		} {
+			t.Run(fmt.Sprintf("%s %v in %s", tc.op, tc.operand, form), func(t *testing.T) {
+				var want []int32
+				if tc.matches {
+					want = []int32{2}
+				}
+				if _, ids, _, _ := readQuery(t, c, &backends.QueryParams{Filter: filter}, 0); !slices.Equal(ids, want) {
+					t.Errorf("ids %v, want %v", ids, want)
+				}
+				res, err := c.Count(context.Background(), &backends.CountParams{Filter: filter})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.Filtered && res.Count != int64(len(want)) {
+					t.Errorf("counted %d, want %d", res.Count, len(want))
+				}
+			})
+		}
+	}
+}
+
+// exprOr returns an $or of n branches two indexes compete for, each with a
+// $expr no document meets.
+func exprOr(n int32) *types.Document {
+	branches := types.MakeArray(int(n))
+	for i := range n {
+		branches.Append(testDoc("k", testDoc("$gte", i), "q", testDoc("$gte", i),
+			"$expr", testDoc("$lt", testArray(testDoc("$add", testArray("$k", int32(0))), -1-i))))
+	}
+	return testDoc("$or", branches)
+}
+
+// TestPlanTrialsShareTheirWork checks the trials of a query do not add up with
+// its $or branches, and that a $expr's stay small.
+func TestPlanTrialsShareTheirWork(t *testing.T) {
+	c := newOrScanCollection(t)
+	beside := exprOr(20)
+	beside.Set("k", testDoc("$gte", int32(0)))
+	for name, filter := range map[string]*types.Document{
+		"lone $or":         exprOr(20),
+		"beside a field":   beside,
+		"no $or":           testDoc("k", testDoc("$gte", int32(0)), "q", testDoc("$gte", int32(0)), "$expr", testDoc("$eq", testArray("$k", int32(-1)))),
+		"nested in an and": testDoc("$and", testArray(exprOr(20), testDoc("k", testDoc("$gte", int32(0))))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := withPlanTrials(context.Background())
+			res, _, err := c.query(ctx, &backends.QueryParams{Filter: filter})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Iter.Close()
+			// One step can pass the limit by the keys it reads.
+			if works := planTrialsFrom(ctx).works; works > exprTrialWorks+10 {
+				t.Errorf("trials did %d works, want at most %d", works, exprTrialWorks)
+			}
+		})
+	}
+}
+
+// endingContext ends once limit work is done.
+type endingContext struct {
+	context.Context
+	limit int64
+	work  func() int64
+}
+
+func (c *endingContext) Err() error {
+	if c.work() >= c.limit {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// TestPlanningStopsWithContext checks planning and reading a filter that
+// rejects every document end with their context, not after the last branch.
+func TestPlanningStopsWithContext(t *testing.T) {
+	c := newOrScanCollection(t)
+	sparse := newSparseBoundCollection(t, "s_1", "t_plain", halfSparseDocs(300)...)
+	minKeys := types.MakeArray(20)
+	for i := range int32(20) {
+		minKeys.Append(testDoc("s", testDoc("$gte", types.MinKey), "z", i))
+	}
+	rejected := types.MakeArray(5)
+	for i := range int32(5) {
+		rejected.Append(testDoc("k", testDoc("$gte", 20*i, "$lt", 20*i+20), "z", i))
+	}
+	competing := exprOr(1)
+	competing.Set("k", testDoc("$gte", int32(0)))
+	competing.Set("q", testDoc("$gte", int32(0)))
+	for name, tc := range map[string]struct {
+		c      *collection
+		filter *types.Document
+	}{
+		"$expr trial":              {c, competing},
+		"MinKey branch trials":     {sparse, testDoc("$or", minKeys)},
+		"union rejecting all read": {c, testDoc("$or", rejected)},
+	} {
+		for _, limit := range []int64{5, 50} {
+			t.Run(fmt.Sprintf("%s/%d", name, limit), func(t *testing.T) {
+				reading, examined := backends.WithExaminedCounts(context.Background())
+				reading = withPlanTrials(reading)
+				work := func() int64 {
+					return int64(planTrialsFrom(reading).works) + examined.Keys() + examined.Docs()
+				}
+				ctx := &endingContext{Context: reading, limit: limit, work: work}
+				res, _, err := tc.c.query(ctx, &backends.QueryParams{Filter: tc.filter})
+				for err == nil {
+					// The handler checks its context between documents.
+					if err = ctx.Err(); err == nil {
+						_, _, err = res.Iter.Next()
+					}
+				}
+				if res != nil {
+					res.Iter.Close()
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("ended with %v after %d keys and documents, want the deadline", err, work())
+				}
+				if late := work() - limit; late > 4 {
+					t.Errorf("read %d more keys and documents after the context ended", late)
 				}
 			})
 		}

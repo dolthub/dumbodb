@@ -107,6 +107,7 @@ func (c *collection) Query(ctx context.Context, params *backends.QueryParams) (*
 // query is Query, also returning the stage tree of the scan that serves
 // params, as explain shows it.
 func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*backends.QueryResult, *explainStage, error) {
+	ctx = withPlanTrials(ctx)
 	m, exists, state, err := c.getMap(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -2233,6 +2234,7 @@ func isOperatorDoc(doc *types.Document) bool {
 }
 
 func (c *collection) Explain(ctx context.Context, params *backends.ExplainParams) (*backends.ExplainResult, error) {
+	ctx = withPlanTrials(ctx)
 	if params == nil {
 		params = new(backends.ExplainParams)
 	}
@@ -2408,11 +2410,18 @@ func (c *collection) countOrDistinctStage(ctx context.Context, asked *backends.E
 	if !count && !distinctFetches(params, idxInfos) {
 		return buildCountOrDistinctPlan(ctx, params, idxInfos), nil
 	}
-	res, stage, err := c.query(backends.WithUncountedReads(ctx), &backends.QueryParams{Filter: asked.Filter, Hint: asked.Hint, Collated: asked.Collated, Collation: asked.Collation})
+	read := &backends.QueryParams{Filter: asked.Filter, Hint: asked.Hint, Collated: asked.Collated, Collation: asked.Collation}
+	if !count {
+		read.Fields = distinctFields(params)
+	}
+	res, stage, err := c.query(backends.WithUncountedReads(ctx), read)
 	if err != nil {
 		return nil, err
 	}
 	res.Iter.Close()
+	if !count && stage.stage == "FETCH" && stage.input.stage == "IXSCAN" && keysHoldDistinct(stage.input.index, params) {
+		return distinctScanStage(stage.input.index, params.DistinctKey), nil
+	}
 	stage = subplanned(params, stage)
 	if count {
 		stage = &explainStage{stage: "COUNT", input: stage}
@@ -2446,6 +2455,47 @@ func distinctFetches(params *backends.ExplainParams, idxInfos []backends.IndexIn
 		}
 	}
 	return true
+}
+
+// distinctFields returns the top-level fields a distinct reads, or nil when its
+// filter does not name them all.
+func distinctFields(params *backends.ExplainParams) []string {
+	var fields []string
+	for _, f := range append(params.Filter.Keys(), params.DistinctKey) {
+		if strings.HasPrefix(f, "$") {
+			return nil
+		}
+		root, _, _ := strings.Cut(f, ".")
+		fields = append(fields, root)
+	}
+	return fields
+}
+
+// keysHoldDistinct reports whether a scan of info for a distinct's filter
+// takes the values from its keys, wherever in them the distinct's key is.
+func keysHoldDistinct(info backends.IndexInfo, params *backends.ExplainParams) bool {
+	if params.Collated || !isSimpleCollation(info.Collation) || !indexHoldsValues(info) ||
+		leadingKeyUnfiltered(info, params.Filter) || !nullBlindFilter(params.Filter) {
+		return false
+	}
+	for _, f := range append(params.Filter.Keys(), params.DistinctKey) {
+		i := slices.IndexFunc(info.Key, func(k backends.IndexKeyPair) bool { return k.Field == f })
+		if i < 0 || info.KeyMultikey(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// distinctScanStage is a distinct answered from info's keys: MongoDB emits
+// PROJECTION_COVERED above DISTINCT_SCAN for a top-level key and
+// PROJECTION_DEFAULT for a dotted one.
+func distinctScanStage(info backends.IndexInfo, key string) *explainStage {
+	projection := "PROJECTION_COVERED"
+	if strings.ContainsRune(key, '.') {
+		projection = "PROJECTION_DEFAULT"
+	}
+	return &explainStage{stage: projection, input: &explainStage{stage: "DISTINCT_SCAN", indexName: info.Name, keyPattern: keyPatternOf(info)}}
 }
 
 // buildCountOrDistinctPlan composes the stage tree for a count or distinct.
@@ -2506,9 +2556,7 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 	}
 
 	// distinct uses a covered index on its key when one exists; the filter
-	// (if any) does not drive selection. MongoDB emits PROJECTION_COVERED
-	// above DISTINCT_SCAN for a top-level key and PROJECTION_DEFAULT for a
-	// dotted one.
+	// (if any) does not drive selection.
 	if !indexPicked && !hintIsNatural(params.Hint) && params.DistinctKey != "" {
 		for _, idx := range idxInfos {
 			if len(idx.Key) == 1 && idx.Key[0].Field == params.DistinctKey {
@@ -2520,12 +2568,7 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 	if !indexPicked {
 		return collscanStage()
 	}
-	leaf := &explainStage{stage: "DISTINCT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
-	projection := "PROJECTION_COVERED"
-	if strings.ContainsRune(params.DistinctKey, '.') {
-		projection = "PROJECTION_DEFAULT"
-	}
-	return &explainStage{stage: projection, input: leaf}
+	return distinctScanStage(picked, params.DistinctKey)
 }
 
 // countsMinMaxKeyBound sets picked to the index tryIndexedCount reads for a
@@ -3744,6 +3787,7 @@ func (c *collection) DeleteAll(ctx context.Context, params *backends.DeleteAllPa
 // filter, dotted paths, $and/$or, no covering index, ...) is declined with
 // Filtered=false and Count=0; the handler must scan.
 func (c *collection) Count(ctx context.Context, params *backends.CountParams) (*backends.CountResult, error) {
+	ctx = withPlanTrials(ctx)
 	m, exists, state, err := c.getMap(ctx)
 	if err != nil {
 		return nil, err

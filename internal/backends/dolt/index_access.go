@@ -106,6 +106,36 @@ const (
 	planTrialFraction = 0.3
 )
 
+// exprTrialWorks bounds the trial a filter with $expr gets only for the errors
+// its documents raise. Its outcome is discarded, so it reads little.
+const exprTrialWorks = 1000
+
+// planTrials is what the trials of one command share, however many plans and
+// $or branches it tries.
+type planTrials struct {
+	// works is how much work they have done.
+	works int
+	// branches holds the plans already chosen for $or branches.
+	branches map[*types.Document]*trialPlan
+}
+
+type planTrialsKey struct{}
+
+// withPlanTrials returns ctx carrying the planTrials of the command it runs.
+func withPlanTrials(ctx context.Context) context.Context {
+	if ctx.Value(planTrialsKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, planTrialsKey{}, &planTrials{branches: map[*types.Document]*trialPlan{}})
+}
+
+func planTrialsFrom(ctx context.Context) *planTrials {
+	if t, ok := ctx.Value(planTrialsKey{}).(*planTrials); ok {
+		return t
+	}
+	return &planTrials{branches: map[*types.Document]*trialPlan{}}
+}
+
 // trialPlan is a candidate of tryPlans: an index access, the clustered scan
 // when clustered is set, or an unbounded scan of an index in sort order when
 // walk names it.
@@ -188,11 +218,14 @@ func (p *trialPlan) better(q *trialPlan) bool {
 // documents without its field, which match the bound, so which plan runs
 // decides the documents returned and sizes alone may not choose it. ok is false
 // when no sparse index competes. Plans competing for a filter with $expr are
-// tried too, but only to raise the errors their documents give.
+// tried briefly too, but only to raise the errors their documents give.
 func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, params *backends.QueryParams) (*trialPlan, bool, error) { //nolint:lll // for readability
 	sparse := anySparseBound(idxInfos, params.Filter)
 	if params.Hint != nil || params.Collated || !sparse && !usesExpr(params.Filter) {
 		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	matchers, err := backends.GetPlanMatchers()
 	if err != nil {
@@ -236,7 +269,13 @@ func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, i
 			return nil, false, err
 		}
 		if ok {
-			ids := newUnionIDStream(ctx, state.ns, primary, idxInfos, idxMaps, or.scans)
+			// Each document read is a step, so the trial's own matcher, not
+			// the union, drops those a branch rejects.
+			scans := slices.Clone(or.scans)
+			for i := range scans {
+				scans[i].residual = nil
+			}
+			ids := newUnionIDStream(ctx, state.ns, primary, idxInfos, idxMaps, scans)
 			add(&trialPlan{access: indexAccess{union: &or}, sorts: !sorted}, ids, ids.streams...)
 		}
 	}
@@ -258,7 +297,15 @@ func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, i
 		return nil, false, nil
 	}
 	if len(plans) > 1 {
-		if err := tryPlans(primary, plans, params); err != nil {
+		limit := exprTrialWorks
+		if sparse {
+			docs, err := primary.Count()
+			if err != nil {
+				return nil, false, err
+			}
+			limit = max(planTrialWorks, int(planTrialFraction*float64(docs)))
+		}
+		if err := tryPlans(ctx, plans, trialTarget(params), limit); err != nil {
 			return nil, false, err
 		}
 	}
@@ -278,22 +325,23 @@ func chosenBy(plans []*trialPlan, i int) bool {
 	})
 }
 
-// tryPlans gives plans equal work until one ends or returns the documents
-// params' caller reads.
-func tryPlans(primary prolly.Map, plans []*trialPlan, params *backends.QueryParams) error {
-	docs, err := primary.Count()
-	if err != nil {
-		return err
-	}
-	target := trialTarget(params)
-	for round := 1; round <= max(planTrialWorks, int(planTrialFraction*float64(docs))); round++ {
+// tryPlans gives plans equal work until one ends or returns target documents,
+// or the trials of ctx's command have done limit works.
+func tryPlans(ctx context.Context, plans []*trialPlan, target, limit int) error {
+	trials := planTrialsFrom(ctx)
+	for round := 1; trials.works < limit; round++ {
 		done := false
 		for _, p := range plans {
 			// A step past repeated keys works ahead of the round.
 			for p.works < round && !p.ended && p.advanced < target {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				before := p.works
 				if err := p.step(target); err != nil {
 					return err
 				}
+				trials.works += p.works - before
 			}
 			done = done || p.works <= round && (p.ended || p.advanced >= target)
 		}
@@ -391,15 +439,23 @@ func chooseOrBranches(ctx context.Context, state *dbState, primary prolly.Map, i
 	if !ok {
 		return nil, nil, false, nil
 	}
+	trials := planTrialsFrom(ctx)
 	choices := make([]indexRangeChoice, len(flat))
 	for i, branch := range flat {
 		if i%256 == 255 && ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
 		}
-		if hint == nil && isSimpleCollation(queryCollation) {
-			won, tried, err := sparseBoundTrial(ctx, state, primary, idxInfos, idxMaps, &backends.QueryParams{Filter: branch, Collation: queryCollation})
-			if err != nil {
-				return nil, nil, false, err
+		if hint == nil && isSimpleCollation(queryCollation) && anySparseBound(idxInfos, branch) {
+			won, tried := trials.branches[branch]
+			if !tried {
+				var err error
+				won, tried, err = sparseBoundTrial(ctx, state, primary, idxInfos, idxMaps, &backends.QueryParams{Filter: branch, Collation: queryCollation})
+				if err != nil {
+					return nil, nil, false, err
+				}
+				if tried {
+					trials.branches[branch] = won
+				}
 			}
 			if tried {
 				if won.clustered || won.access.union != nil {
@@ -455,6 +511,10 @@ func (u *unionIDStream) holdsAtMost(n int) (bool, error) {
 
 func (u *unionIDStream) next() (indexEntry, error) {
 	for u.at < len(u.streams) {
+		// A caller checks its context only between the entries returned.
+		if err := u.ctx.Err(); err != nil {
+			return indexEntry{}, err
+		}
 		e, err := u.streams[u.at].next()
 		if err != nil {
 			return indexEntry{}, err

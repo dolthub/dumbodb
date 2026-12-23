@@ -290,6 +290,9 @@ func (s *indexIDStream) next() (indexEntry, error) {
 		if s.seen != nil {
 			if _, dup := s.seen[string(e.id)]; dup {
 				s.count(e.gapKeys+1, 0)
+				if s.read%256 == 0 && s.ctx.Err() != nil {
+					return indexEntry{}, s.ctx.Err()
+				}
 				continue
 			}
 			s.seen[string(e.id)] = struct{}{}

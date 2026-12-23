@@ -47,7 +47,7 @@ func equalityIntersection(v any, simpleCollation bool) (reduced any, empty, ok b
 				meets = meets && !sameValue(eq, operand)
 			}
 		case "$gt", "$gte", "$lt", "$lte":
-			if !comparable(eq, operand) {
+			if !comparable(eq, operand) && !isMinMaxKey(operand) {
 				meets = false
 				continue
 			}
@@ -161,6 +161,12 @@ func sameValue(a, b any) bool {
 // comparison's bounds stay within.
 func comparable(a, b any) bool {
 	return types.SameTypeClass(a, b)
+}
+
+// isMinMaxKey reports whether v is MinKey or MaxKey, which a comparison bounds
+// values of every type by.
+func isMinMaxKey(v any) bool {
+	return v == types.MinKey || v == types.MaxKey
 }
 
 // equalitiesAlone returns filter with each condition equalityIntersection
