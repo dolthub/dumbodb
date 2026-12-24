@@ -496,7 +496,7 @@ func leadingAlternatives(ctx context.Context, info backends.IndexInfo, bounds ke
 		}
 		b, _ := f.operator(c.op, c.v)
 		alternative := slices.Clone(bounds)
-		alternative[0] = allValues.intersect(b)
+		alternative[0] = b
 		if servesByBounds(ctx, info, alternative, filter) {
 			out = append(out, alternative)
 		}

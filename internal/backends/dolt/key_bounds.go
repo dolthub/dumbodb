@@ -54,6 +54,14 @@ type fieldBounds []keyInterval
 
 var allValues = fieldBounds{{}}
 
+// boundsOf returns the bounds iv makes, which are none when it is empty.
+func boundsOf(iv keyInterval) fieldBounds {
+	if len(iv.hi) > 0 && bytes.Compare(iv.lo, iv.hi) >= 0 {
+		return nil
+	}
+	return fieldBounds{iv}
+}
+
 func (b fieldBounds) all() bool {
 	return len(b) == 1 && len(b[0].lo) == 0 && len(b[0].hi) == 0
 }
@@ -193,24 +201,59 @@ type keyField struct {
 	multikey, sparse bool
 	// anyMultikey is set when some field of the index is multikey.
 	anyMultikey bool
-	// ctx, once done, leaves the rest of a long list unread.
-	ctx context.Context
+	work        *boundsWork
+}
+
+// boundsWork counts the values and intervals handled for a field's bounds,
+// nested lists included, to stop soon after ctx ends.
+type boundsWork struct {
+	ctx       context.Context
+	unchecked int
+	ended     bool
 }
 
 func newKeyField(ctx context.Context, idx backends.IndexInfo, i int) keyField {
-	return keyField{name: idx.Key[i].Field, multikey: idx.KeyMultikey(i), sparse: idx.Sparse, anyMultikey: idx.Multikey, ctx: ctx}
+	return keyField{name: idx.Key[i].Field, multikey: idx.KeyMultikey(i), sparse: idx.Sparse, anyMultikey: idx.Multikey, work: &boundsWork{ctx: ctx}}
 }
 
-// stopped reports, now and then, whether ctx ended before value i of a list.
-func (f keyField) stopped(i int) bool {
-	return i%1024 == 1023 && f.ctx.Err() != nil
+// stopped reports whether the context ended before handling n more values or
+// intervals. It checks once every 1,024 of them.
+func (f keyField) stopped(n int) bool {
+	w := f.work
+	if w.unchecked += n; w.unchecked >= 1024 {
+		w.unchecked = 0
+		w.ended = w.ctx.Err() != nil
+	}
+	return w.ended
+}
+
+// intersectAll intersects bounds in pairs, so that a long one is not copied
+// for each of the others. It overwrites bounds.
+func (f keyField) intersectAll(bounds []fieldBounds) fieldBounds {
+	if len(bounds) == 0 {
+		return allValues
+	}
+	for len(bounds) > 1 {
+		for i := 0; i < len(bounds); i += 2 {
+			b := bounds[i]
+			if i+1 < len(bounds) {
+				if f.stopped(len(b) + len(bounds[i+1])) {
+					return allValues
+				}
+				b = b.intersect(bounds[i+1])
+			}
+			bounds[i/2] = b
+		}
+		bounds = bounds[:(len(bounds)+1)/2]
+	}
+	return bounds[0]
 }
 
 // condition returns bounds holding every value a document matching f: v has in
 // the index, from the operators mongod uses the index for. On a multikey field
 // they are those of one operator, as different elements can meet each.
 func (f keyField) condition(v any) fieldBounds {
-	bounds := allValues
+	var bounds []fieldBounds
 	first := math.MaxInt
 	for _, c := range conditionOperators(v) {
 		if !f.usable(c.op, c.v) {
@@ -218,14 +261,14 @@ func (f keyField) condition(v any) fieldBounds {
 		}
 		if !f.multikey {
 			b, _ := f.operator(c.op, c.v)
-			bounds = bounds.intersect(b)
+			bounds = append(bounds, b)
 		} else if rank := operatorRank(c.op, c.v); rank < first {
 			first = rank
 			b, _ := f.operator(c.op, c.v)
-			bounds = allValues.intersect(b)
+			bounds = []fieldBounds{b}
 		}
 	}
-	return bounds
+	return f.intersectAll(bounds)
 }
 
 type fieldOperator struct {
@@ -315,7 +358,7 @@ func (f keyField) excludes(values *types.Array) bool {
 		return false
 	}
 	for i := range values.Len() {
-		if f.stopped(i) {
+		if f.stopped(1) {
 			return false
 		}
 		switch must.NotFail(values.Get(i)).(type) {
@@ -461,7 +504,7 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 		if !ok {
 			return allValues, false
 		}
-		return fieldBounds{{lo: lo, hi: hi}}, true
+		return boundsOf(keyInterval{lo: lo, hi: hi}), true
 
 	case "$in":
 		values, ok := v.(*types.Array)
@@ -470,7 +513,7 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 		}
 		exact = true
 		for i := range values.Len() {
-			if f.stopped(i) {
+			if f.stopped(1) {
 				return allValues, false
 			}
 			vb, vexact := f.operator("$eq", must.NotFail(values.Get(i)))
@@ -484,17 +527,21 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 			return allValues, false
 		}
 		b = allValues
+		var each []fieldBounds
 		var least []byte
 		for i := range values.Len() {
-			if f.stopped(i) {
+			if f.stopped(1) {
 				return allValues, false
 			}
 			value := must.NotFail(values.Get(i))
 			if !f.multikey {
-				b = b.intersect(f.condition(value))
+				each = append(each, f.condition(value))
 			} else if encoded := idxpkg.EncodeValue(value); least == nil || bytes.Compare(encoded, least) < 0 {
 				least, b = encoded, f.condition(value)
 			}
+		}
+		if !f.multikey {
+			b = f.intersectAll(each)
 		}
 		return b, false
 
@@ -547,7 +594,7 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 func (f keyField) excluding(values *types.Array) fieldBounds {
 	var excluded fieldBounds
 	for i := range values.Len() {
-		if f.stopped(i) {
+		if f.stopped(1) {
 			return allValues
 		}
 		value := must.NotFail(values.Get(i))
@@ -641,7 +688,7 @@ func (f keyField) keysDecideOperator(op string, v any) (ok, nulls bool) {
 			return false, false
 		}
 		for i := range values.Len() {
-			if f.stopped(i) {
+			if f.stopped(1) {
 				return false, false
 			}
 			valueOK, valueNulls := f.keysDecideOperator("$eq", must.NotFail(values.Get(i)))
@@ -698,7 +745,7 @@ func (f keyField) keysExclude(values *types.Array) bool {
 		return values.Len() == 1 && isNull(must.NotFail(values.Get(0)))
 	}
 	for i := range values.Len() {
-		if f.stopped(i) {
+		if f.stopped(1) {
 			return false
 		}
 		switch must.NotFail(values.Get(i)).(type) {
@@ -745,7 +792,7 @@ func halfBounds(op string, v any, within keyInterval) fieldBounds {
 	case "$lte":
 		within.hi = idxpkg.UpperBoundInclusive(v)
 	}
-	return fieldBounds{within}
+	return boundsOf(within)
 }
 
 // typeInterval returns every value from the type of first to that of last.
@@ -773,6 +820,9 @@ func (f keyField) typeBounds(v any) fieldBounds {
 	case *types.Array:
 		var b fieldBounds
 		for _, t := range arrayValues(v) {
+			if f.stopped(1) {
+				return allValues
+			}
 			b = append(b, f.typeBounds(t)...)
 		}
 		return unionBounds(b)

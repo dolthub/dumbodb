@@ -238,6 +238,14 @@ func TestLongListBounds(t *testing.T) {
 			even.Append(i)
 		}
 	}
+	elements := testArray(testDoc("$elemMatch", testDoc("$nin", even)))
+	for i := range int32(2_000) {
+		elements.Append(testDoc("$elemMatch", testDoc("$gt", i)))
+	}
+	nested := testDoc("$nin", even)
+	for range 80 {
+		nested = testDoc("$elemMatch", nested)
+	}
 	info := backends.IndexInfo{Key: []backends.IndexKeyPair{{Field: "a"}}}
 	for name, tc := range map[string]struct {
 		condition any
@@ -246,6 +254,8 @@ func TestLongListBounds(t *testing.T) {
 		"Nin":   {testDoc("$nin", even), even.Len() + 1},
 		"Not":   {testDoc("$not", testDoc("$in", even)), even.Len() + 1},
 		"InNin": {testDoc("$in", all, "$nin", even), all.Len() - even.Len()},
+		"All":   {testDoc("$all", elements), even.Len() + 1 - 2_000/2},
+		"Deep":  {nested, even.Len() + 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -275,10 +285,10 @@ func TestKeyFieldRules(t *testing.T) {
 		sparse
 	)
 	fields := []keyField{
-		plain:         {name: "e", ctx: context.Background()},
-		otherMultikey: {name: "e", anyMultikey: true, ctx: context.Background()},
-		multikey:      {name: "e", multikey: true, anyMultikey: true, ctx: context.Background()},
-		sparse:        {name: "e", sparse: true, ctx: context.Background()},
+		plain:         {name: "e", work: &boundsWork{ctx: context.Background()}},
+		otherMultikey: {name: "e", anyMultikey: true, work: &boundsWork{ctx: context.Background()}},
+		multikey:      {name: "e", multikey: true, anyMultikey: true, work: &boundsWork{ctx: context.Background()}},
+		sparse:        {name: "e", sparse: true, work: &boundsWork{ctx: context.Background()}},
 	}
 	x := testDoc("x", int32(1))
 	for name, tc := range map[string]struct {
