@@ -17,6 +17,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/dolthub/dumbodb/internal/backends"
 	"github.com/dolthub/dumbodb/internal/handler/common"
@@ -66,7 +67,9 @@ func explainDistinctScanGroup(ctx context.Context, db backends.Database, coll ba
 	rest := docs[ds.group+1:]
 	var returned []int32
 	if execStats {
+		started := time.Now()
 		groups, keys := distinctScanCounts(ctx, coll, qp, ds)
+		elapsed := time.Since(started)
 		var docsExamined int32
 		if ds.fetch {
 			docsExamined = groups
@@ -84,7 +87,7 @@ func explainDistinctScanGroup(ctx context.Context, db backends.Database, coll ba
 		response.Set("executionStats", must.NotFail(types.NewDocument(
 			"executionSuccess", true,
 			"nReturned", groups,
-			"executionTimeMillis", int64(0),
+			"executionTimeMillis", elapsed.Milliseconds(),
 			"totalKeysExamined", keys,
 			"totalDocsExamined", docsExamined,
 			"executionStages", stagesDoc,

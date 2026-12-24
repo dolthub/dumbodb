@@ -516,7 +516,7 @@ func (h *Handler) MsgAggregate(connCtx context.Context, msg *wire.OpMsg) (*wire.
 
 		if !cInfo.IsView && !h.DisablePushdown {
 			if fields, ok := pipelineRootFields(aggregationStages); ok {
-				qp.Fields = fields
+				qp.Fields, qp.Returned = fields, pipelineReturnedFields(aggregationStages)
 			}
 		}
 
@@ -603,6 +603,7 @@ func (h *Handler) MsgAggregate(connCtx context.Context, msg *wire.OpMsg) (*wire.
 		if qp.Sort != nil && qp.Sort.Keys()[0] != "$natural" {
 			sortStage = stagesDocuments[pushdownSortStageIndex(aggregationStages)]
 		}
+		qp.SortsInMemory = sort.Len() > 0 && qp.Sort == nil
 		qp.LimitHint = pushdownLimit(pushdownStages)
 
 		var hintOrder, hintSortFilter *types.Document
@@ -2093,7 +2094,7 @@ func wrapAggregateExecutorError(err error) error {
 		return err
 	}
 	inner := cmdErr.Err().Error()
-	if strings.Contains(inner, "PlanExecutor error during aggregation") {
+	if strings.Contains(inner, "PlanExecutor error during aggregation") || strings.HasPrefix(inner, common.PlanTrialErrorPrefix) {
 		return err
 	}
 	return handlererrors.NewCommandErrorMsg(

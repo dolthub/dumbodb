@@ -56,6 +56,15 @@ func findRootFields(params *common.FindParams) ([]string, bool) {
 	return roots, true
 }
 
+// findReturnedFields is findRootFields without the fields only the filter
+// reads.
+func findReturnedFields(params *common.FindParams) []string {
+	unfiltered := *params
+	unfiltered.Filter = nil
+	roots, _ := findRootFields(&unfiltered)
+	return roots
+}
+
 // projectionExcludesID reports whether projection drops _id.
 func projectionExcludesID(projection *types.Document) bool {
 	v, err := projection.Get("_id")

@@ -47,7 +47,7 @@ func equalityIntersection(v any, simpleCollation bool) (reduced any, empty, ok b
 				meets = meets && !sameValue(eq, operand)
 			}
 		case "$gt", "$gte", "$lt", "$lte":
-			if !comparable(eq, operand) {
+			if !comparable(eq, operand) && !isMinMaxKey(operand) {
 				meets = false
 				continue
 			}
@@ -84,15 +84,24 @@ func equalityIntersection(v any, simpleCollation bool) (reduced any, empty, ok b
 	return must.NotFail(types.NewDocument("$eq", eq)), false, true
 }
 
-// filterNeverMatches reports whether a field of filter must equal a value it
-// must also differ from, which no document meets: mongod plans it as EOF.
+// filterNeverMatches reports whether a field of filter must equal one of no
+// values, or a value it must also differ from, which no document meets: mongod
+// plans it as EOF.
 func filterNeverMatches(filter *types.Document) bool {
 	for _, k := range filter.Keys() {
 		if strings.HasPrefix(k, "$") {
 			continue
 		}
 		ops, ok := must.NotFail(filter.Get(k)).(*types.Document)
-		if !ok || !ops.Has("$eq") {
+		if !ok {
+			continue
+		}
+		if in, _ := ops.Get("$in"); in != nil {
+			if arr, isArr := in.(*types.Array); isArr && arr.Len() == 0 {
+				return true
+			}
+		}
+		if !ops.Has("$eq") {
 			continue
 		}
 		eq := must.NotFail(ops.Get("$eq"))
@@ -152,6 +161,12 @@ func sameValue(a, b any) bool {
 // comparison's bounds stay within.
 func comparable(a, b any) bool {
 	return types.SameTypeClass(a, b)
+}
+
+// isMinMaxKey reports whether v is MinKey or MaxKey, which a comparison bounds
+// values of every type by.
+func isMinMaxKey(v any) bool {
+	return v == types.MinKey || v == types.MaxKey
 }
 
 // equalitiesAlone returns filter with each condition equalityIntersection

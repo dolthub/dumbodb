@@ -245,9 +245,14 @@ statements:
 
 		res, err := c.Query(ctx, &qp)
 		if err != nil {
-			// mongod reports a filter its planner cannot bound as a write error.
+			// mongod reports a filter its planner cannot bound, or fails to
+			// evaluate, as a write error.
+			var ce *handlererrors.CommandError
 			if code, msg, ok := handlererrors.IndexKeyError(err); ok {
-				if statementFailed(i, handlererrors.NewCommandErrorMsg(code, msg).(*handlererrors.CommandError)) {
+				ce = handlererrors.NewCommandErrorMsg(code, msg).(*handlererrors.CommandError)
+			}
+			if ce != nil || errors.As(err, &ce) {
+				if statementFailed(i, ce) {
 					break statements
 				}
 				continue

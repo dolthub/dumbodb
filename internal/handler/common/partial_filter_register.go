@@ -15,10 +15,16 @@
 package common
 
 import (
+	"errors"
+
 	"github.com/dolthub/dumbodb/internal/backends"
 	"github.com/dolthub/dumbodb/internal/collation"
+	"github.com/dolthub/dumbodb/internal/handler/handlererrors"
 	"github.com/dolthub/dumbodb/internal/types"
 )
+
+// PlanTrialErrorPrefix begins the message of an error a trial of plans raises.
+const PlanTrialErrorPrefix = "error while multiplanner was selecting best plan :: caused by :: "
 
 // init wires FilterDocumentColl as the global partial-index filter matcher (so
 // the backend can rebuild IndexInfo.MatchesPartialFilter closures after loading
@@ -30,6 +36,37 @@ func init() {
 	backends.RegisterFilterCanonicalizer(canonicalFilterCopy)
 	backends.RegisterPartialFilterCompiler(compilePartialFilter)
 	backends.RegisterValidatorMatcher(FilterDocument)
+	backends.RegisterPlanMatchers(planMatchers{})
+}
+
+// planMatchers implements backends.PlanMatchers.
+type planMatchers struct{}
+
+func (planMatchers) CollectionScan(filter *types.Document) backends.DocumentMatcher {
+	return newPlanMatcher(filter, PlanCollectionScan)
+}
+
+func (planMatchers) IndexScan(filter *types.Document) backends.DocumentMatcher {
+	return newPlanMatcher(filter, PlanIndexScan)
+}
+
+func (planMatchers) WholeIndexScan(filter *types.Document, field string) (backends.DocumentMatcher, bool) {
+	if !ConstrainsField(filter, field) {
+		return nil, false
+	}
+	return newPlanMatcher(filter, PlanIndexScanOn(field)), true
+}
+
+func newPlanMatcher(filter *types.Document, plan PlanMode) backends.DocumentMatcher {
+	fc := NewFilterContext(nil, plan)
+	return func(doc *types.Document) (bool, error) {
+		ok, err := fc.Match(doc, filter)
+		var cmdErr *handlererrors.CommandError
+		if errors.As(err, &cmdErr) {
+			err = cmdErr.WithMessage(PlanTrialErrorPrefix + cmdErr.Err().Error())
+		}
+		return ok, err
+	}
 }
 
 func canonicalFilterCopy(filter *types.Document) *types.Document {

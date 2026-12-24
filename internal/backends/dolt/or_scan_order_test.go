@@ -89,6 +89,51 @@ func TestOrBranchScans(t *testing.T) {
 	}
 }
 
+// TestOrBesideOtherPredicates checks an $or keeps its index union when other
+// predicates sit beside it, unless one of their indexes reads less.
+func TestOrBesideOtherPredicates(t *testing.T) {
+	c := newOrScanCollection(t)
+	doc := func(pairs ...any) *types.Document { return must.NotFail(types.NewDocument(pairs...)) }
+	branches := func(docs ...*types.Document) any { return must.NotFail(orFilter(docs...).Get("$or")) }
+	or := branches(doc("k", int32(1)), doc("q", int32(2)))
+	wideOr := branches(doc("k", doc("$gt", int32(200))), doc("q", int32(2)))
+	union := []string{"FETCH", "OR", "IXSCAN(a_q)", "IXSCAN(k)"}
+	for _, tc := range []struct {
+		name   string
+		filter *types.Document
+		want   []string
+		docs   int64
+	}{
+		{"unindexed field first", doc("z", int32(1), "$or", or), union, 2},
+		{"unindexed field last", doc("$or", or, "z", int32(1)), union, 2},
+		{"another operator", doc("$nor", branches(doc("z", int32(1))), "$or", or), union, 2},
+		{"equalities on one field", doc("z", int32(1), "$or", branches(doc("k", int32(1)), doc("k", int32(9)))), []string{"FETCH", "IXSCAN(k)"}, 2},
+		{"wider index beside", doc("k", doc("$gt", int32(200)), "$or", or), union, 2},
+		{"narrower index beside", doc("$or", wideOr, "q", int32(250)), []string{"FETCH", "IXSCAN(a_q)"}, 1},
+		{"a branch without an index", doc("z", int32(1), "$or", branches(doc("k", int32(1)), doc("y", int32(2)))), []string{"COLLSCAN"}, 301},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, examined := backends.WithExaminedCounts(context.Background())
+			res, plan, err := c.query(ctx, &backends.QueryParams{Filter: tc.filter})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Iter.Close()
+			for {
+				if _, _, err := res.Iter.Next(); err != nil {
+					break
+				}
+			}
+			if got := planChain(plan); !slices.Equal(got, tc.want) {
+				t.Errorf("plan %s, want %s", strings.Join(got, " > "), strings.Join(tc.want, " > "))
+			}
+			if examined.Docs() != tc.docs {
+				t.Errorf("examined %d docs, want %d", examined.Docs(), tc.docs)
+			}
+		})
+	}
+}
+
 // TestMultiIntervalScanKeys checks a scan of several intervals counts the
 // keys it lands on outside them, as MongoDB's IXSCAN does, unless each
 // interval is read from its own seek.
