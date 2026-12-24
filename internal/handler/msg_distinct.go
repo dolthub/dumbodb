@@ -205,6 +205,7 @@ func (h *Handler) execDistinctReading(ctx context.Context, c backends.Collection
 	if fields, ok := common.FilterRootFields(params.Filter); ok {
 		keyRoot, _, _ := strings.Cut(params.Key, ".")
 		qp.Fields = append(fields, keyRoot)
+		qp.Returned = []string{params.Key}
 	}
 	if !h.DisablePushdown {
 		qp.Filter = params.Filter

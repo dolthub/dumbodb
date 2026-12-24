@@ -1218,7 +1218,7 @@ func readOrUnion(ctx context.Context, ns tree.NodeStore, primary prolly.Map, idx
 // when a single-predicate branch on another index follows, or last. A branch
 // its index does not bound keeps its filter as the scan's residual, matched
 // before the union when matching needs no collation.
-func orBranchScans(idxInfos []backends.IndexInfo, flat []*types.Document, choices []indexRangeChoice, simpleCollation bool) []indexRangeChoice {
+func orBranchScans(ctx context.Context, idxInfos []backends.IndexInfo, flat []*types.Document, choices []indexRangeChoice, simpleCollation bool) []indexRangeChoice {
 	order := make([]int, len(flat))
 	for i := range order {
 		order[i] = i
@@ -1242,13 +1242,23 @@ func orBranchScans(idxInfos []backends.IndexInfo, flat []*types.Document, choice
 			scans = append(scans, choice)
 			continue
 		}
+		ranges := choice.ranges()
+		if choice.bounds != nil {
+			info := idxInfos[choice.mapIdx]
+			if ok, _ := newKeyField(ctx, info, 0).keysDecide(v0(flat[i], info.Key[0].Field)); !ok {
+				choice.residual = flat[i]
+				scans = append(scans, choice)
+				continue
+			}
+			ranges = choice.bounds.leadingRanges()
+		}
 		if pending != nil && pending.mapIdx != choice.mapIdx {
 			flush()
 		}
 		if pending == nil {
 			pending = &indexRangeChoice{mapIdx: choice.mapIdx}
 		}
-		pending.pointRanges = append(pending.pointRanges, choice.ranges()...)
+		pending.pointRanges = append(pending.pointRanges, ranges...)
 	}
 	flush()
 	return scans
@@ -2326,7 +2336,7 @@ func (c *collection) Explain(ctx context.Context, params *backends.ExplainParams
 // in find, only a pushable sort reaches the backend; another is applied in
 // memory over the filter's plan.
 func explainQueryParams(params *backends.ExplainParams) *backends.QueryParams {
-	qp := &backends.QueryParams{Filter: params.Filter, Hint: params.Hint, Collated: params.Collated, Collation: params.Collation, Fields: params.Fields}
+	qp := &backends.QueryParams{Filter: params.Filter, Hint: params.Hint, Collated: params.Collated, Collation: params.Collation, Fields: params.Fields, Returned: params.Returned}
 	if backends.PushableSort(params.Sort) {
 		qp.Sort = params.Sort
 	} else {
@@ -2458,8 +2468,10 @@ func (c *collection) countOrDistinctStage(ctx context.Context, asked *backends.E
 		return buildCountOrDistinctPlan(ctx, params, idxInfos), nil
 	}
 	read := &backends.QueryParams{Filter: asked.Filter, Hint: asked.Hint, Collated: asked.Collated, Collation: asked.Collation}
-	if !count {
-		read.Fields = distinctFields(params)
+	if count {
+		read.Returned = []string{}
+	} else {
+		read.Fields, read.Returned = distinctFields(params), []string{params.DistinctKey}
 	}
 	res, stage, err := c.query(backends.WithUncountedReads(ctx), read)
 	if err != nil {

@@ -18,8 +18,11 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"regexp"
 	"slices"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/dolthub/dolt/go/store/prolly"
 
@@ -84,18 +87,19 @@ func (b fieldBounds) complement() fieldBounds {
 
 func (b fieldBounds) intersect(other fieldBounds) fieldBounds {
 	var out fieldBounds
-	for _, x := range b {
-		for _, y := range other {
-			iv := x
-			if bytes.Compare(y.lo, iv.lo) > 0 {
-				iv.lo = y.lo
-			}
-			if len(iv.hi) == 0 || len(y.hi) > 0 && bytes.Compare(y.hi, iv.hi) < 0 {
-				iv.hi = y.hi
-			}
-			if len(iv.hi) == 0 || bytes.Compare(iv.lo, iv.hi) < 0 {
-				out = append(out, iv)
-			}
+	for len(b) > 0 && len(other) > 0 {
+		iv := b[0]
+		if bytes.Compare(other[0].lo, iv.lo) > 0 {
+			iv.lo = other[0].lo
+		}
+		if hi := other[0].hi; len(iv.hi) == 0 || len(hi) > 0 && bytes.Compare(hi, iv.hi) < 0 {
+			iv.hi = hi
+			other = other[1:]
+		} else {
+			b = b[1:]
+		}
+		if len(iv.hi) == 0 || bytes.Compare(iv.lo, iv.hi) < 0 {
+			out = append(out, iv)
 		}
 	}
 	return out
@@ -120,15 +124,8 @@ func unionBounds(ivs fieldBounds) fieldBounds {
 // the first one above it.
 func (b fieldBounds) find(value []byte) (at int, in bool) {
 	probe := append(bytes.Clone(value), entryDiscriminator)
-	for i, iv := range b {
-		if bytes.Compare(probe, iv.lo) < 0 {
-			return i, false
-		}
-		if len(iv.hi) == 0 || bytes.Compare(probe, iv.hi) < 0 {
-			return i, true
-		}
-	}
-	return len(b), false
+	at = sort.Search(len(b), func(i int) bool { return len(b[i].hi) == 0 || bytes.Compare(probe, b[i].hi) < 0 })
+	return at, at < len(b) && bytes.Compare(probe, b[at].lo) >= 0
 }
 
 // keyBounds bounds every field of a compound index. A scan by them skips the
@@ -138,9 +135,9 @@ type keyBounds []fieldBounds
 
 // chooseKeyBounds returns the bounds filter gives each field of idx, or nil
 // when they are not known to hold every match.
-func chooseKeyBounds(idx backends.IndexInfo, filter *types.Document) keyBounds {
+func chooseKeyBounds(ctx context.Context, idx backends.IndexInfo, filter *types.Document) (keyBounds, error) {
 	if indexCollated(idx) {
-		return nil
+		return nil, nil
 	}
 	bounds := make(keyBounds, len(idx.Key))
 	for i, k := range idx.Key {
@@ -149,9 +146,9 @@ func chooseKeyBounds(idx backends.IndexInfo, filter *types.Document) keyBounds {
 		if err != nil || isGeoKey(k) || k.Hashed || k.Text || i > 0 && sharesMultikeyPrefix(idx, i) {
 			continue
 		}
-		bounds[i] = keyField{name: k.Field, multikey: idx.KeyMultikey(i), sparse: idx.Sparse}.condition(v)
+		bounds[i] = newKeyField(ctx, idx, i).condition(v)
 	}
-	return bounds
+	return bounds, ctx.Err()
 }
 
 // skips reports whether a scan by b skips keys that one range, or ranges of
@@ -168,6 +165,18 @@ func (b keyBounds) skips() bool {
 	return false
 }
 
+// leadingRanges returns the ranges of keys the first field's bounds hold.
+func (b keyBounds) leadingRanges() [][2][]byte {
+	ranges := make([][2][]byte, len(b[0]))
+	for i, iv := range b[0] {
+		ranges[i] = [2][]byte{iv.lo, iv.hi}
+		if len(b) > 1 {
+			ranges[i] = [2][]byte{bracketSuffix(iv.lo), bracketSuffix(iv.hi)}
+		}
+	}
+	return ranges
+}
+
 // outside returns the first field of values its bounds exclude, or -1.
 func (b keyBounds) outside(values [][]byte) (field, next int) {
 	for i, v := range values {
@@ -182,46 +191,197 @@ func (b keyBounds) outside(values [][]byte) (field, next int) {
 type keyField struct {
 	name             string
 	multikey, sparse bool
+	// anyMultikey is set when some field of the index is multikey.
+	anyMultikey bool
+	// ctx, once done, leaves the rest of a long list unread.
+	ctx context.Context
+}
+
+func newKeyField(ctx context.Context, idx backends.IndexInfo, i int) keyField {
+	return keyField{name: idx.Key[i].Field, multikey: idx.KeyMultikey(i), sparse: idx.Sparse, anyMultikey: idx.Multikey, ctx: ctx}
+}
+
+// stopped reports, now and then, whether ctx ended before value i of a list.
+func (f keyField) stopped(i int) bool {
+	return i%1024 == 1023 && f.ctx.Err() != nil
 }
 
 // condition returns bounds holding every value a document matching f: v has in
-// the index. On a multikey field they are those of one operator, as different
-// elements can meet each.
+// the index, from the operators mongod uses the index for. On a multikey field
+// they are those of one operator, as different elements can meet each.
 func (f keyField) condition(v any) fieldBounds {
-	if inner, ok := elemMatchOperators(v); ok {
-		v, f.multikey = inner, false
-	}
-	ops, isDoc := v.(*types.Document)
-	if !isDoc || !isOperatorDoc(ops) {
-		b, _ := f.operator("$eq", v)
-		return b
-	}
-	if ops.Has("$regex") {
-		if ranges, ok := regexPrefixRanges(ops); ok {
-			return rangeBounds(ranges)
-		}
-		return allValues
-	}
-	if f.multikey {
-		for _, op := range multikeyOperators {
-			if v, err := ops.Get(op); err == nil {
-				b, _ := f.operator(op, v)
-				return b
-			}
-		}
-		return allValues
-	}
 	bounds := allValues
-	for _, op := range ops.Keys() {
-		b, _ := f.operator(op, must.NotFail(ops.Get(op)))
-		bounds = bounds.intersect(b)
+	first := math.MaxInt
+	for _, c := range conditionOperators(v) {
+		if !f.usable(c.op, c.v) {
+			continue
+		}
+		if !f.multikey {
+			b, _ := f.operator(c.op, c.v)
+			bounds = bounds.intersect(b)
+		} else if rank := operatorRank(c.op, c.v); rank < first {
+			first = rank
+			b, _ := f.operator(c.op, c.v)
+			bounds = allValues.intersect(b)
+		}
 	}
 	return bounds
 }
 
-// multikeyOperators are the operators mongod bounds a multikey field by, the
-// one it prefers first.
-var multikeyOperators = []string{"$lte", "$lt", "$eq", "$gt", "$gte", "$mod", "$exists", "$in", "$not", "$ne", "$nin", "$type"}
+type fieldOperator struct {
+	op string
+	v  any
+}
+
+// conditionOperators splits a field's condition into its operators, a $regex
+// with its $options into the Regex they make.
+func conditionOperators(v any) []fieldOperator {
+	ops, isDoc := v.(*types.Document)
+	if !isDoc || !isOperatorDoc(ops) {
+		return []fieldOperator{{"$eq", v}}
+	}
+	out := make([]fieldOperator, 0, ops.Len())
+	for _, op := range ops.Keys() {
+		v := must.NotFail(ops.Get(op))
+		switch op {
+		case "$options":
+			continue
+		case "$regex":
+			re, ok := v.(types.Regex)
+			if !ok {
+				re.Pattern, _ = v.(string)
+			}
+			if options, _ := ops.Get("$options"); options != nil {
+				str, _ := options.(string)
+				re.Options += str
+			}
+			op, v = "$eq", re
+		}
+		out = append(out, fieldOperator{op, v})
+	}
+	return out
+}
+
+// usable reports whether mongod uses an index on f for {op: v}.
+func (f keyField) usable(op string, v any) bool {
+	switch op {
+	case "$gt", "$lt", "$mod", "$type", "$all":
+		return true
+	case "$eq", "$gte", "$lte":
+		return !f.sparse || !isNull(v)
+	case "$in":
+		values, ok := v.(*types.Array)
+		return ok && (!f.sparse || !slices.ContainsFunc(arrayValues(values), isNull))
+	case "$exists":
+		return !f.sparse || existsTruthy(v)
+	case "$elemMatch":
+		inner, ok := v.(*types.Document)
+		if !ok || !isOperatorDoc(inner) {
+			return false
+		}
+		f.multikey = false
+		return f.usableFor(inner)
+	case "$ne":
+		return f.excludes(must.NotFail(types.NewArray(v)))
+	case "$nin":
+		values, ok := v.(*types.Array)
+		return ok && f.excludes(values)
+	case "$not":
+		op, v, ok := soleOperator(v)
+		if !ok {
+			return false
+		}
+		if values, ok := equalityValues(op, v); ok {
+			return f.excludes(values)
+		}
+		switch op {
+		case "$gt", "$gte", "$lt", "$lte":
+			_, isArray := v.(*types.Array)
+			return !isArray && !f.sparse && !(f.multikey && isMinMaxKey(v) && (op == "$gt" || op == "$lt"))
+		case "$exists":
+			return !f.sparse && existsTruthy(v)
+		}
+	}
+	return false
+}
+
+func (f keyField) usableFor(v any) bool {
+	return slices.ContainsFunc(conditionOperators(v), func(c fieldOperator) bool { return f.usable(c.op, c.v) })
+}
+
+// excludes is usable for a condition that a value equals none of values.
+func (f keyField) excludes(values *types.Array) bool {
+	if f.sparse && !(values.Len() == 1 && isNull(must.NotFail(values.Get(0)))) {
+		return false
+	}
+	for i := range values.Len() {
+		if f.stopped(i) {
+			return false
+		}
+		switch must.NotFail(values.Get(i)).(type) {
+		case *types.Array, types.Regex:
+			return false
+		case nil, types.NullType:
+			if f.multikey {
+				return false
+			}
+		}
+	}
+	return values.Len() > 0
+}
+
+func arrayValues(a *types.Array) []any {
+	values := make([]any, a.Len())
+	for i := range values {
+		values[i] = must.NotFail(a.Get(i))
+	}
+	return values
+}
+
+// operatorRank orders the operators of a multikey field, the one mongod bounds
+// it by first.
+func operatorRank(op string, v any) int {
+	switch op {
+	case "$elemMatch":
+		return 0
+	case "$eq", "$all":
+		if _, isRegex := v.(types.Regex); isRegex {
+			return 6
+		}
+		return 1
+	case "$lte":
+		return 2
+	case "$lt":
+		return 3
+	case "$gt":
+		return 4
+	case "$gte":
+		return 5
+	case "$mod":
+		return 7
+	case "$exists":
+		if !existsTruthy(v) {
+			return 18
+		}
+		return 8
+	case "$in", "$nin":
+		rank := 9
+		if values, ok := v.(*types.Array); ok && values.Len() == 1 {
+			rank = 1
+		}
+		if op == "$nin" {
+			rank += 10
+		}
+		return rank
+	case "$ne":
+		return 11
+	case "$not":
+		if op, v, ok := soleOperator(v); ok {
+			return 10 + operatorRank(op, v)
+		}
+	}
+	return 20
+}
 
 func rangeBounds(ranges [][2][]byte) fieldBounds {
 	var b fieldBounds
@@ -247,7 +407,10 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 			if ranges, ok := regexPrefixRanges(v); ok {
 				return rangeBounds(ranges), false
 			}
-			return allValues, false
+			return append(typeInterval("", ""), typeInterval(types.Regex{}, types.Regex{})...), false
+		case *types.Document:
+			// Keys hold a document's fields in canonical order.
+			return fieldBounds{pointInterval(v)}, bytes.Equal(idxpkg.EncodeID(v), idxpkg.EncodeValue(v))
 		case *types.Array:
 			if isEmptyArrayEquality(v) {
 				return rangeBounds(emptyArrayRanges()), false
@@ -255,31 +418,44 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 			// Its first element's key, or its own as an element of an array.
 			first, _ := f.operator("$eq", must.NotFail(v.Get(0)))
 			return unionBounds(append(slices.Clone(first), pointInterval(v))), false
-		case *types.Document:
-			return fieldBounds{pointInterval(v)}, false
 		}
 		return fieldBounds{pointInterval(v)}, true
 
 	case "$gt", "$gte", "$lt", "$lte":
-		if isNull(v) && strings.HasSuffix(op, "e") {
-			return f.operator("$eq", v)
+		inclusive := strings.HasSuffix(op, "e")
+		if isNull(v) {
+			if inclusive {
+				return f.operator("$eq", v)
+			}
+			return nil, true
 		}
 		if isNaN(v) {
 			return allValues, false
 		}
-		if d, ok := v.(types.Decimal128); ok {
-			return decimalBounds(op, d), false
+		if _, ok := v.(types.Decimal128); ok {
+			numbers := numericBounds()[0]
+			numbers.lo = idxpkg.LowerBoundExclusive(math.NaN())
+			return halfBounds(op, v, numbers), true
 		}
 		if isMinMaxKey(v) {
-			if lo, hi, ok := minMaxKeyBounds(must.NotFail(types.NewDocument(op, v))); ok {
-				return fieldBounds{{lo: lo, hi: hi}}, false
-			}
-			return allValues, false
+			return halfBounds(op, v, keyInterval{}), !f.multikey
 		}
-		if doc, ok := v.(*types.Document); ok {
-			// Every document, as a superset of those doc's order selects.
-			class := idxpkg.EncodeValue(doc)[0]
-			return fieldBounds{{lo: []byte{class}, hi: []byte{class + 1}}}, false
+		switch v := v.(type) {
+		case *types.Array:
+			switch {
+			case op == "$lt" || op == "$lte":
+				return halfBounds("$lte", v, keyInterval{}), false
+			case v.Len() == 0:
+				return allValues, false
+			}
+			// An array sorts by its first element, whose key it holds.
+			return halfBounds("$gte", must.NotFail(v.Get(0)), keyInterval{}), false
+		case *types.Document:
+			documents := typeInterval(v, v)
+			if !keysOrderLike(v) {
+				return documents, false
+			}
+			return halfBounds(op, v, documents[0]), true
 		}
 		lo, hi, ok := indexBoundsForFilterValue(must.NotFail(types.NewDocument(op, v)))
 		if !ok {
@@ -294,43 +470,62 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 		}
 		exact = true
 		for i := range values.Len() {
+			if f.stopped(i) {
+				return allValues, false
+			}
 			vb, vexact := f.operator("$eq", must.NotFail(values.Get(i)))
 			b, exact = append(b, vb...), exact && vexact
 		}
 		return unionBounds(b), exact
 
-	case "$ne", "$nin":
-		values := must.NotFail(types.NewArray(v))
-		if op == "$nin" {
-			var ok bool
-			if values, ok = v.(*types.Array); !ok {
-				return allValues, false
-			}
+	case "$all":
+		values, ok := v.(*types.Array)
+		if !ok {
+			return allValues, false
 		}
 		b = allValues
+		var least []byte
 		for i := range values.Len() {
-			value := must.NotFail(values.Get(i))
-			switch value.(type) {
-			case *types.Array, types.Regex:
+			if f.stopped(i) {
 				return allValues, false
 			}
-			if isNullEquality(value) && !f.multikey && !strings.Contains(f.name, ".") {
-				// null does not equal a stored undefined.
-				b = b.intersect(fieldBounds{pointInterval(types.Null)}.complement())
-				continue
-			}
-			if eq, ok := f.operator("$eq", value); ok {
-				b = b.intersect(eq.complement())
+			value := must.NotFail(values.Get(i))
+			if !f.multikey {
+				b = b.intersect(f.condition(value))
+			} else if encoded := idxpkg.EncodeValue(value); least == nil || bytes.Compare(encoded, least) < 0 {
+				least, b = encoded, f.condition(value)
 			}
 		}
 		return b, false
 
-	case "$not":
-		ops, ok := v.(*types.Document)
-		if !ok || !isOperatorDoc(ops) || ops.Len() != 1 {
+	case "$elemMatch":
+		inner, ok := v.(*types.Document)
+		if !ok || !isOperatorDoc(inner) {
 			return allValues, false
 		}
-		if b, ok := f.operator(ops.Keys()[0], must.NotFail(ops.Get(ops.Keys()[0]))); ok {
+		f.multikey = false
+		return f.condition(inner), false
+
+	case "$ne":
+		return f.excluding(must.NotFail(types.NewArray(v))), false
+
+	case "$nin":
+		if values, ok := v.(*types.Array); ok {
+			return f.excluding(values), false
+		}
+
+	case "$not":
+		op, v, ok := soleOperator(v)
+		if !ok {
+			return allValues, false
+		}
+		if values, ok := equalityValues(op, v); ok {
+			return f.excluding(values), false
+		}
+		if op == "$exists" && existsTruthy(v) {
+			return f.operator("$eq", types.Null)
+		}
+		if b, ok := f.operator(op, v); ok {
 			return b.complement(), false
 		}
 
@@ -343,18 +538,181 @@ func (f keyField) operator(op string, v any) (b fieldBounds, exact bool) {
 		return numericBounds(), false
 
 	case "$type":
-		if isNumericType(v) {
-			return numericBounds(), false
-		}
-		if (v == "null" || v == int32(10)) && f.holdsNull() {
-			return fieldBounds{pointInterval(types.Null)}, false
-		}
-		if v == "string" || v == int32(2) {
-			lo, hi, _ := idxpkg.BracketRange("")
-			return fieldBounds{{lo: lo, hi: hi}}, false
-		}
+		return f.typeBounds(v), false
 	}
 	return allValues, false
+}
+
+// excluding returns bounds holding every value that equals none of values.
+func (f keyField) excluding(values *types.Array) fieldBounds {
+	var excluded fieldBounds
+	for i := range values.Len() {
+		if f.stopped(i) {
+			return allValues
+		}
+		value := must.NotFail(values.Get(i))
+		switch value.(type) {
+		case *types.Array, types.Regex:
+			return allValues
+		}
+		if isNullEquality(value) && !f.multikey && !strings.Contains(f.name, ".") {
+			// null does not equal a stored undefined.
+			excluded = append(excluded, pointInterval(types.Null))
+		} else if eq, ok := f.operator("$eq", value); ok {
+			excluded = append(excluded, eq...)
+		}
+	}
+	return unionBounds(excluded).complement()
+}
+
+func soleOperator(v any) (op string, operand any, ok bool) {
+	ops, isDoc := v.(*types.Document)
+	if !isDoc || !isOperatorDoc(ops) || ops.Len() != 1 {
+		return "", nil, false
+	}
+	op = ops.Keys()[0]
+	return op, must.NotFail(ops.Get(op)), true
+}
+
+// equalityValues returns the values {op: v} matches by equality alone.
+func equalityValues(op string, v any) (*types.Array, bool) {
+	if isNull(v) && (op == "$gte" || op == "$lte") {
+		op = "$eq"
+	}
+	switch op {
+	case "$eq":
+		return must.NotFail(types.NewArray(v)), true
+	case "$in":
+		values, ok := v.(*types.Array)
+		return values, ok
+	}
+	return nil, false
+}
+
+// keysDecide reports whether mongod can tell from the index's keys which
+// documents match f: v, without fetching them. nulls is set when it can only
+// if the caller reads no field, as a key does not tell null from missing.
+func (f keyField) keysDecide(v any) (ok, nulls bool) {
+	ops, isDoc := v.(*types.Document)
+	if !isDoc || !isOperatorDoc(ops) {
+		return f.keysDecideOperator("$eq", v)
+	}
+	if ops.Has("$regex") {
+		_, prefixed := regexPrefixRanges(ops)
+		pattern, _ := must.NotFail(ops.Get("$regex")).(string)
+		return !f.anyMultikey || prefixed && isLiteralPrefix(pattern), false
+	}
+	if f.multikey && ops.Len() > 1 {
+		return false, false
+	}
+	for _, op := range ops.Keys() {
+		opOK, opNulls := f.keysDecideOperator(op, must.NotFail(ops.Get(op)))
+		if !opOK {
+			return false, false
+		}
+		nulls = nulls || opNulls
+	}
+	return true, nulls
+}
+
+func (f keyField) keysDecideOperator(op string, v any) (ok, nulls bool) {
+	switch op {
+	case "$eq", "$gt", "$gte", "$lt", "$lte":
+		switch v := v.(type) {
+		case *types.Array:
+			return false, false
+		case nil, types.NullType:
+			if strings.HasSuffix(op, "t") {
+				return true, false
+			}
+			return !f.sparse, true
+		case types.Regex:
+			_, prefixed := regexPrefixRanges(v)
+			return op == "$eq" && (!f.anyMultikey || prefixed && isLiteralPrefix(v.Pattern)), false
+		}
+		if isMinMaxKey(v) && strings.HasSuffix(op, "t") {
+			return !f.anyMultikey, false
+		}
+		return true, false
+
+	case "$in":
+		values, isArray := v.(*types.Array)
+		if !isArray {
+			return false, false
+		}
+		for i := range values.Len() {
+			if f.stopped(i) {
+				return false, false
+			}
+			valueOK, valueNulls := f.keysDecideOperator("$eq", must.NotFail(values.Get(i)))
+			if !valueOK {
+				return false, false
+			}
+			nulls = nulls || valueNulls
+		}
+		return true, nulls
+
+	case "$ne":
+		return f.keysExclude(must.NotFail(types.NewArray(v))), false
+
+	case "$nin":
+		values, isArray := v.(*types.Array)
+		return isArray && f.keysExclude(values), false
+
+	case "$not":
+		op, v, single := soleOperator(v)
+		if !single {
+			return false, false
+		}
+		if values, equality := equalityValues(op, v); equality {
+			return f.keysExclude(values), false
+		}
+		switch op {
+		case "$gt", "$gte", "$lt", "$lte":
+			_, isArray := v.(*types.Array)
+			return !isArray && !f.multikey && !f.sparse, false
+		}
+
+	case "$mod":
+		return !f.anyMultikey, false
+
+	case "$type":
+		switch v {
+		case "number", "object", "objectId", "bool", "date", int32(3), int32(7), int32(8), int32(9):
+			return true, false
+		case "null", "array", "undefined", int32(10), int32(4), int32(6):
+			return false, false
+		}
+		_, isList := v.(*types.Array)
+		return !isList && !f.anyMultikey, false
+	}
+	return false, false
+}
+
+// keysExclude is keysDecide for a condition that a value equals none of values.
+func (f keyField) keysExclude(values *types.Array) bool {
+	if f.multikey {
+		return false
+	}
+	if f.sparse {
+		return values.Len() == 1 && isNull(must.NotFail(values.Get(0)))
+	}
+	for i := range values.Len() {
+		if f.stopped(i) {
+			return false
+		}
+		switch must.NotFail(values.Get(i)).(type) {
+		case *types.Array, types.Regex:
+			return false
+		}
+	}
+	return true
+}
+
+// isLiteralPrefix reports whether pattern only asks for a literal prefix.
+func isLiteralPrefix(pattern string) bool {
+	literal, anchored := strings.CutPrefix(pattern, "^")
+	return anchored && regexp.QuoteMeta(literal) == literal
 }
 
 // holdsNull reports whether the index holds null, or undefined, for every
@@ -375,28 +733,93 @@ func numericBounds() fieldBounds {
 	return fieldBounds{{lo: idxpkg.LowerBoundInclusive(math.NaN()), hi: hi}}
 }
 
-// decimalBounds returns the numbers {op: d} matches, with d itself.
-func decimalBounds(op string, d types.Decimal128) fieldBounds {
-	b := numericBounds()
-	if op == "$gt" || op == "$gte" {
-		b[0].lo = idxpkg.LowerBoundInclusive(d)
-	} else {
-		b[0].hi = idxpkg.UpperBoundInclusive(d)
+// halfBounds returns the values {op: v} matches between those of within.
+func halfBounds(op string, v any, within keyInterval) fieldBounds {
+	switch op {
+	case "$gt":
+		within.lo = idxpkg.LowerBoundExclusive(v)
+	case "$gte":
+		within.lo = idxpkg.LowerBoundInclusive(v)
+	case "$lt":
+		within.hi = idxpkg.UpperBoundExclusive(v)
+	case "$lte":
+		within.hi = idxpkg.UpperBoundInclusive(v)
 	}
-	return b
+	return fieldBounds{within}
 }
 
-func isNumericType(v any) bool {
+// typeInterval returns every value from the type of first to that of last.
+func typeInterval(first, last any) fieldBounds {
+	return fieldBounds{{lo: idxpkg.EncodeValue(first)[:1], hi: []byte{idxpkg.EncodeValue(last)[0] + 1}}}
+}
+
+// keysOrderLike reports whether documents' keys sort against that of doc as
+// the documents do: only when its fields are in canonical order, and here, to
+// keep to what is simple to tell, hold no decimal, array or document.
+func keysOrderLike(doc *types.Document) bool {
+	for _, v := range doc.Values() {
+		switch v.(type) {
+		case types.Decimal128, *types.Array, *types.Document:
+			return false
+		}
+	}
+	return slices.IsSorted(doc.Keys())
+}
+
+// typeBounds returns bounds holding every value of the $type v, a name, a
+// number or a list of them.
+func (f keyField) typeBounds(v any) fieldBounds {
+	switch v := v.(type) {
+	case *types.Array:
+		var b fieldBounds
+		for _, t := range arrayValues(v) {
+			b = append(b, f.typeBounds(t)...)
+		}
+		return unionBounds(b)
+	case int64:
+		return f.typeBounds(int32(v))
+	case float64:
+		return f.typeBounds(int32(v))
+	}
 	switch v {
 	case "number", "int", "long", "double", "decimal", int32(1), int32(16), int32(18), int32(19):
-		return true
+		return numericBounds()
+	case "string", "symbol", int32(2), int32(14):
+		return typeInterval("", "")
+	case "object", int32(3):
+		return typeInterval(types.MakeDocument(0), types.MakeDocument(0))
+	case "binData", int32(5):
+		return typeInterval(types.Binary{}, types.Binary{})
+	case "objectId", int32(7):
+		return typeInterval(types.ObjectID{}, types.ObjectID{})
+	case "bool", int32(8):
+		return typeInterval(false, true)
+	case "date", int32(9):
+		return typeInterval(time.Time{}, time.Time{})
+	case "timestamp", int32(17):
+		return typeInterval(types.Timestamp(0), types.Timestamp(0))
+	case "regex", int32(11):
+		return typeInterval(types.Regex{}, types.Regex{})
+	case "null", int32(10):
+		if f.holdsNull() {
+			return fieldBounds{pointInterval(types.Null)}
+		}
+	case "minKey", int32(-1):
+		return fieldBounds{pointInterval(types.MinKey)}
+	case "maxKey", int32(127):
+		return fieldBounds{pointInterval(types.MaxKey)}
 	}
-	return false
+	return allValues
 }
 
 func isNaN(v any) bool {
-	f, ok := v.(float64)
-	return ok && math.IsNaN(f)
+	switch v := v.(type) {
+	case float64:
+		return math.IsNaN(v)
+	case types.Decimal128:
+		return v.H>>58&0x1F == 0x1F
+	}
+	return false
 }
 
 // keyScan reads the entries of an index that its bounds hold, seeking past

@@ -134,6 +134,10 @@ type QueryParams struct {
 	// Fields, if non-nil, names the only top-level fields the caller reads.
 	// Returned documents may omit any other field.
 	Fields []string
+
+	// Returned, if non-nil, names those of Fields the caller reads other than
+	// to apply Filter: none when it only counts. It only informs planning.
+	Returned []string
 }
 
 type QueryResult struct {
@@ -300,6 +304,9 @@ type ExplainParams struct {
 	// Fields names the only top-level fields the explained read returns, as
 	// QueryParams.Fields.
 	Fields []string
+
+	// Returned is QueryParams.Returned for the explained read.
+	Returned []string
 
 	// CountOnly is set for a pipeline that only counts the documents Filter
 	// matches in a $group, which MongoDB plans as a GROUP over a scan.

@@ -110,10 +110,12 @@ const (
 // branches, so that no branch is tried again.
 type planTrials struct {
 	branches map[*types.Document]*trialPlan
-	// sort and sortsInMemory are the command's, which mongod plans each branch
-	// with, though not with its limit.
+	// sort, sortsInMemory and returned are the command's, which mongod plans
+	// each branch with, though not with its limit, nor knowing that it only
+	// counts.
 	sort          *types.Document
 	sortsInMemory bool
+	returned      []string
 }
 
 type planTrialsKey struct{}
@@ -127,6 +129,9 @@ func withPlanTrials(ctx context.Context, params *backends.QueryParams) context.C
 	trials := &planTrials{branches: map[*types.Document]*trialPlan{}}
 	if params != nil {
 		trials.sort, trials.sortsInMemory = params.Sort, params.SortsInMemory
+		if len(params.Returned) > 0 {
+			trials.returned = params.Returned
+		}
 	}
 	return context.WithValue(ctx, planTrialsKey{}, trials)
 }
@@ -238,12 +243,31 @@ func (p *trialPlan) better(q *trialPlan) bool {
 
 // trialCovers reports whether mongod answers params from info's keys alone.
 func trialCovers(ctx context.Context, info backends.IndexInfo, params *backends.QueryParams) bool {
-	read := *params
-	if backends.IsCountScan(ctx) {
-		read.Fields = params.Filter.Keys()
+	returned := params.Returned
+	if returned == nil || leadingKeyUnfiltered(info, params.Filter) {
+		return false
 	}
-	c := coveredRead(info, &read)
-	return c != nil && !c.fetchNull
+	keyOf := func(field string) int {
+		return slices.IndexFunc(info.Key, func(k backends.IndexKeyPair) bool {
+			return k.Field == field && !isGeoKey(k) && !k.Hashed && !k.Text
+		})
+	}
+	for _, field := range returned {
+		if i := keyOf(field); i < 0 || info.KeyMultikey(i) {
+			return false
+		}
+	}
+	for _, field := range params.Filter.Keys() {
+		i := keyOf(field)
+		if i < 0 || i > 0 && sharesMultikeyPrefix(info, i) {
+			return false
+		}
+		ok, nulls := newKeyField(ctx, info, i).keysDecide(must.NotFail(params.Filter.Get(field)))
+		if !ok || nulls && len(returned) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sparseBoundTrial picks the plan for params as mongod's trial does when a
@@ -257,12 +281,20 @@ func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, i
 	if params.Hint != nil || params.Collated || !sparse && !exprCanFail(params.Filter) {
 		return nil, false, nil
 	}
+	best, err := tryIndexPlans(ctx, state, primary, idxInfos, idxMaps, params, sparse)
+	return best, sparse && best != nil, err
+}
+
+// tryIndexPlans returns the plan mongod's trial picks for params, or nil when
+// there is none. bySparse adds the plans that can compete with a sparse index;
+// without it only those a $expr can fail in are tried.
+func tryIndexPlans(ctx context.Context, state *dbState, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, params *backends.QueryParams, bySparse bool) (*trialPlan, error) { //nolint:lll // for readability
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	matchers, err := backends.GetPlanMatchers()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	ctx = backends.WithUncountedReads(ctx)
 	var plans []*trialPlan
@@ -280,30 +312,45 @@ func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, i
 		p.iter = newIndexRangeIter(ctx, state, primary, ids, nil, idxMaps...)
 		plans = append(plans, p)
 	}
+	addIndex := func(i int, choice indexRangeChoice, bounds keyBounds, matches backends.DocumentMatcher) {
+		info := idxInfos[i]
+		reverse, yieldsSort := indexScanSortOrder(info, params.Filter, params.Sort, params.Collation)
+		if bounds.skips() {
+			choice.bounds = bounds
+		}
+		ids := trialStream(ctx, info, idxMaps[i], choice, bounds, yieldsSort && reverse != info.Key[0].Descending)
+		add(&trialPlan{access: indexAccess{choice: choice}, matches: matches, sorts: !sorted && !yieldsSort, covered: trialCovers(ctx, info, params)}, ids, ids)
+	}
 	for i, info := range idxInfos {
 		choice, ok := chooseIndexRange(ctx, onlyIndex(idxInfos, i), params.Filter, nil, params.Collation, params.Fields)
-		bounds := chooseKeyBounds(info, params.Filter)
-		if !ok && sparse && servesByBounds(info, bounds, params.Filter) {
-			choice, ok = indexRangeChoice{mapIdx: i, bounds: bounds}, true
+		bounds, err := chooseKeyBounds(ctx, info, params.Filter)
+		if err != nil {
+			return nil, err
+		}
+		if bySparse {
+			if alternatives := leadingAlternatives(ctx, info, bounds, params.Filter); len(alternatives) > 0 {
+				for _, bounds := range alternatives {
+					addIndex(i, indexRangeChoice{mapIdx: i, bounds: bounds}, bounds, nil)
+				}
+				continue
+			}
+			if !ok && servesByBounds(ctx, info, bounds, params.Filter) {
+				choice, ok = indexRangeChoice{mapIdx: i, bounds: bounds}, true
+			}
 		}
 		var matches backends.DocumentMatcher
-		if !ok && !sparse && holdsEveryDocument(info) {
+		if !ok && !bySparse && holdsEveryDocument(info) {
 			choice.mapIdx = i
 			matches, ok = matchers.WholeIndexScan(params.Filter, info.Key[0].Field)
 		}
 		if ok {
-			reverse, yieldsSort := indexScanSortOrder(info, params.Filter, params.Sort, params.Collation)
-			if bounds.skips() {
-				choice.bounds = bounds
-			}
-			ids := trialStream(ctx, info, idxMaps[i], choice, bounds, yieldsSort && reverse != info.Key[0].Descending)
-			add(&trialPlan{access: indexAccess{choice: choice}, matches: matches, sorts: !sorted && !yieldsSort, covered: trialCovers(ctx, info, params)}, ids, ids)
+			addIndex(i, choice, bounds, matches)
 		}
 	}
 	for _, clause := range orClauses(params.Filter) {
 		or, ok, err := chooseOrScans(ctx, state, primary, idxInfos, idxMaps, clause, nil, params.Collation)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if ok {
 			// Each document read is a step, so the trial's own matcher, not
@@ -330,21 +377,21 @@ func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, i
 	if bounds, ok := clusteredIDBounds(ctx, params.Filter); ok || idSort {
 		iter, err := clusteredScan(ctx, state, primary, bounds, idSort && descending, new(backends.QueryParams))
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		plans = append(plans, &trialPlan{clustered: true, matches: matchers.CollectionScan(params.Filter), sorts: !sorted && !idSort, iter: iter})
 	}
 	if len(plans) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 	if len(plans) > 1 {
 		docs, err := primary.Count()
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		limit := max(planTrialWorks, int(planTrialFraction*float64(docs)))
 		if err := tryPlans(ctx, plans, trialTarget(params), limit); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 	best := plans[0]
@@ -353,7 +400,7 @@ func sparseBoundTrial(ctx context.Context, state *dbState, primary prolly.Map, i
 			best = p
 		}
 	}
-	return best, sparse, nil
+	return best, nil
 }
 
 // trialStream is choice.stream in the order mongod reads the index, by which a
@@ -417,18 +464,47 @@ func anySparseBound(idxInfos []backends.IndexInfo, filter *types.Document) bool 
 	return false
 }
 
-// servesByBounds reports whether info holds every match of filter and bounds,
-// those filter gives its fields, make it a plan of mongod's: they narrow its
-// leading field, or filter has a condition there that every key meets.
-func servesByBounds(info backends.IndexInfo, bounds keyBounds, filter *types.Document) bool {
-	if bounds == nil {
+// servesByBounds reports whether info holds every match of filter and mongod
+// uses it for the condition on its leading field; bounds are those filter gives
+// info's fields.
+func servesByBounds(ctx context.Context, info backends.IndexInfo, bounds keyBounds, filter *types.Document) bool {
+	if bounds == nil || !filter.Has(info.Key[0].Field) {
 		return false
 	}
-	if _, null := bounds[0].find(idxpkg.EncodeValue(types.Null)); info.Sparse && !null {
-		info.Sparse = false
+	v := v0(filter, info.Key[0].Field)
+	if info.Sparse {
+		// The documents a sparse index leaves out match no condition that
+		// excludes null, nor $exists: true.
+		_, null := bounds[0].find(idxpkg.EncodeValue(types.Null))
+		info.Sparse = null && !slices.ContainsFunc(conditionOperators(v), func(c fieldOperator) bool { return c.op == "$exists" && existsTruthy(c.v) })
 	}
-	return holdsEveryDocument(info) &&
-		(!bounds[0].all() || boundsOnlyMinMaxKey(filter, info.Key[0].Field) || isExistsTrue(v0(filter, info.Key[0].Field)))
+	return holdsEveryDocument(info) && newKeyField(ctx, info, 0).usableFor(v)
+}
+
+// leadingAlternatives returns the bounds of each plan mongod has for info when
+// its leading field is multikey under several operators: one operator bounds
+// the field, and any may.
+func leadingAlternatives(ctx context.Context, info backends.IndexInfo, bounds keyBounds, filter *types.Document) []keyBounds {
+	if bounds == nil || !info.KeyMultikey(0) || !filter.Has(info.Key[0].Field) {
+		return nil
+	}
+	f := newKeyField(ctx, info, 0)
+	var out []keyBounds
+	for _, c := range conditionOperators(v0(filter, info.Key[0].Field)) {
+		if !f.usable(c.op, c.v) {
+			continue
+		}
+		b, _ := f.operator(c.op, c.v)
+		alternative := slices.Clone(bounds)
+		alternative[0] = allValues.intersect(b)
+		if servesByBounds(ctx, info, alternative, filter) {
+			out = append(out, alternative)
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
 }
 
 // holdsEveryDocument reports whether a scan of all of info reads every
@@ -493,7 +569,7 @@ func chooseOrScans(ctx context.Context, state *dbState, primary prolly.Map, idxI
 	if !ok || err != nil {
 		return orScans{}, false, err
 	}
-	return orScans{scans: orBranchScans(idxInfos, flat, choices, isSimpleCollation(queryCollation))}, true, nil
+	return orScans{scans: orBranchScans(ctx, idxInfos, flat, choices, isSimpleCollation(queryCollation))}, true, nil
 }
 
 func chooseOrBranches(ctx context.Context, state *dbState, primary prolly.Map, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, clause, hint any, queryCollation *types.Document) ([]*types.Document, []indexRangeChoice, bool, error) { //nolint:lll // for readability
@@ -502,34 +578,38 @@ func chooseOrBranches(ctx context.Context, state *dbState, primary prolly.Map, i
 		return nil, nil, false, nil
 	}
 	trials := planTrialsFrom(ctx)
+	mayTry := hint == nil && isSimpleCollation(queryCollation)
+	besideSparse := mayTry && slices.ContainsFunc(flat, func(b *types.Document) bool { return anySparseBound(idxInfos, b) })
 	choices := make([]indexRangeChoice, len(flat))
 	for i, branch := range flat {
 		if i%256 == 255 && ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
 		}
-		if hint == nil && isSimpleCollation(queryCollation) && anySparseBound(idxInfos, branch) {
+		try := mayTry && anySparseBound(idxInfos, branch)
+		if !try {
+			choices[i], ok = chooseIndexRange(ctx, idxInfos, branch, hint, queryCollation, nil)
+			// Beside a sparse scan the other branches decide whether the $or
+			// reads the indexes, and so which documents it returns.
+			try = !ok && besideSparse
+		}
+		if try {
 			won, tried := trials.branches[branch]
 			if !tried {
 				var err error
-				won, tried, err = sparseBoundTrial(ctx, state, primary, idxInfos, idxMaps, &backends.QueryParams{
-					Filter: branch, Collation: queryCollation, Sort: trials.sort, SortsInMemory: trials.sortsInMemory,
-				})
+				won, err = tryIndexPlans(ctx, state, primary, idxInfos, idxMaps, &backends.QueryParams{
+					Filter: branch, Collation: queryCollation, Sort: trials.sort, SortsInMemory: trials.sortsInMemory, Returned: trials.returned,
+				}, true)
 				if err != nil {
 					return nil, nil, false, err
 				}
-				if tried {
-					trials.branches[branch] = won
-				}
+				trials.branches[branch] = won
 			}
-			if tried {
-				if won.clustered || won.walk != "" || won.access.union != nil {
-					return nil, nil, false, nil
-				}
-				choices[i] = won.access.choice
-				continue
+			if won == nil || won.clustered || won.walk != "" || won.access.union != nil {
+				return nil, nil, false, nil
 			}
+			choices[i] = won.access.choice
+			continue
 		}
-		choices[i], ok = chooseIndexRange(ctx, idxInfos, branch, hint, queryCollation, nil)
 		if !ok || hint != nil && choices[i].whole() {
 			return nil, nil, false, nil
 		}
@@ -690,7 +770,7 @@ func (c *collection) countingOr(ctx context.Context, state *dbState, primary pro
 	if err != nil || !ok {
 		return orScans{}, nil, nil, false, err
 	}
-	or := orScans{scans: orBranchScans(idxInfos, flat, choices, true)}
+	or := orScans{scans: orBranchScans(ctx, idxInfos, flat, choices, true)}
 	fetches := false
 	for _, scan := range or.scans {
 		// A merged scan holds branches of one predicate; the others keep

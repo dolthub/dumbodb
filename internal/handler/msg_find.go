@@ -390,7 +390,7 @@ func (h *Handler) makeFindQueryParams(ctx context.Context, params *common.FindPa
 
 	if !h.DisablePushdown {
 		if fields, ok := findRootFields(params); ok {
-			qp.Fields = fields
+			qp.Fields, qp.Returned = fields, findReturnedFields(params)
 		}
 	}
 	// With no projection find only reads documents and returns them as

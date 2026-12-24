@@ -172,7 +172,7 @@ func runExplainedWrite(ctx context.Context, coll backends.Collection, qp *backen
 // every candidate is examined and the limit only caps what is returned.
 func runExplainedFind(ctx context.Context, coll backends.Collection, qp *backends.ExplainParams) explainRun {
 	limit := int32(max(qp.Limit, -qp.Limit))
-	query := &backends.QueryParams{Filter: qp.Filter, Collated: qp.Collated, Collation: qp.Collation, Hint: qp.Hint, Fields: qp.Fields}
+	query := &backends.QueryParams{Filter: qp.Filter, Collated: qp.Collated, Collation: qp.Collation, Hint: qp.Hint, Fields: qp.Fields, Returned: qp.Returned}
 	if limit > 0 {
 		query.LimitHint = qp.Skip + int64(limit)
 	}
@@ -574,9 +574,12 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 	switch {
 	case h.DisablePushdown:
 	case params.CommandName == "find":
-		qp.Fields, _ = findRootFields(&common.FindParams{Filter: params.Filter, Sort: params.Sort, Projection: params.Projection})
+		fp := &common.FindParams{Filter: params.Filter, Sort: params.Sort, Projection: params.Projection}
+		qp.Fields, _ = findRootFields(fp)
+		qp.Returned = findReturnedFields(fp)
 	case params.Aggregate && !viaView:
 		qp.Fields, _ = pipelineRootFields(params.StagesDocs)
+		qp.Returned = pipelineReturnedFields(params.StagesDocs)
 	}
 	var afterCount []any
 	if params.Aggregate && !viaView && !h.DisablePushdown {

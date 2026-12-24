@@ -516,7 +516,7 @@ func (h *Handler) MsgAggregate(connCtx context.Context, msg *wire.OpMsg) (*wire.
 
 		if !cInfo.IsView && !h.DisablePushdown {
 			if fields, ok := pipelineRootFields(aggregationStages); ok {
-				qp.Fields = fields
+				qp.Fields, qp.Returned = fields, pipelineReturnedFields(aggregationStages)
 			}
 		}
 
