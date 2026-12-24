@@ -375,6 +375,8 @@ func (h *Handler) makeFindQueryParams(ctx context.Context, params *common.FindPa
 		// A $natural sort is honored by the scan; a field sort may be served by
 		// walking an index, which the backend reports with QueryResult.Sorted.
 		qp.Sort = params.Sort
+	default:
+		qp.SortsInMemory = params.Sort.Len() > 0
 	}
 
 	// Limit pushdown is not applied if:

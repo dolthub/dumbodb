@@ -110,6 +110,10 @@ type QueryParams struct {
 	// unbounded. It only informs planning; the backend does not apply it.
 	LimitHint int64
 
+	// SortsInMemory is set when the caller orders the documents by a sort
+	// that Sort does not hold, so it reads them all whatever its limit.
+	SortsInMemory bool
+
 	// Hint forces index selection: a name string or key-pattern document
 	// selects that index; {$natural: <int>} forces a collection scan.
 	Hint any

@@ -263,19 +263,45 @@ func orClauses(filter *types.Document) []any {
 	return clauses
 }
 
-// usesExpr reports whether filter has a $expr condition, at the top level or
-// in a logical operator's clauses.
-func usesExpr(filter *types.Document) bool {
-	if filter.Has("$expr") {
+// exprCanFail reports whether filter has a $expr condition, at the top level
+// or in a logical operator's clauses, that can raise an error for a document.
+func exprCanFail(filter *types.Document) bool {
+	if e, err := filter.Get("$expr"); err == nil && !neverFails(e) {
 		return true
 	}
 	for _, op := range []string{"$and", "$or", "$nor"} {
 		clauses, _ := v0(filter, op).(*types.Array)
 		for i := range clauses.Len() {
-			if clause, ok := must.NotFail(clauses.Get(i)).(*types.Document); ok && usesExpr(clause) {
+			if clause, ok := must.NotFail(clauses.Get(i)).(*types.Document); ok && exprCanFail(clause) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// neverFails reports whether the aggregation expression e is made only of
+// fields, constants, and operators that take values of every type.
+func neverFails(e any) bool {
+	switch e := e.(type) {
+	case *types.Array:
+		for i := range e.Len() {
+			if !neverFails(must.NotFail(e.Get(i))) {
+				return false
+			}
+		}
+	case *types.Document:
+		for _, k := range e.Keys() {
+			switch k {
+			case "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$cmp", "$and", "$or", "$not", "$ifNull":
+				if !neverFails(must.NotFail(e.Get(k))) {
+					return false
+				}
+			case "$literal":
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }

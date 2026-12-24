@@ -107,7 +107,7 @@ func (c *collection) Query(ctx context.Context, params *backends.QueryParams) (*
 // query is Query, also returning the stage tree of the scan that serves
 // params, as explain shows it.
 func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*backends.QueryResult, *explainStage, error) {
-	ctx = withPlanTrials(ctx)
+	ctx = withPlanTrials(ctx, params)
 	m, exists, state, err := c.getMap(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -202,7 +202,7 @@ func (c *collection) query(ctx context.Context, params *backends.QueryParams) (*
 		}
 		if !anyIndexYieldsSort(infos, params.Sort) {
 			unsorted := *params
-			unsorted.Sort = nil
+			unsorted.Sort, unsorted.SortsInMemory = nil, true
 			return c.query(ctx, &unsorted)
 		}
 	}
@@ -909,6 +909,9 @@ func indexRangeEntries(ctx context.Context, idxMaps []prolly.Map, choices ...ind
 // The caller counts the keys of the plan it uses.
 func scanIndexChoice(ctx context.Context, idxInfos []backends.IndexInfo, idxMaps []prolly.Map, choice indexRangeChoice, keepValues bool, maxEntries int) (*indexLookupPlan, error) {
 	idxMap := idxMaps[choice.mapIdx]
+	if choice.bounds != nil {
+		return scanKeyBounds(ctx, idxInfos[choice.mapIdx], idxMap, choice, keepValues, maxEntries)
+	}
 	var primaryIDBytesList, valuesList [][]byte
 	for _, r := range choice.ranges() {
 		remaining := -1
@@ -949,6 +952,35 @@ func scanIndexChoice(ctx context.Context, idxInfos []backends.IndexInfo, idxMaps
 	return plan, nil
 }
 
+// scanKeyBounds is scanIndexChoice for a choice with bounds.
+func scanKeyBounds(ctx context.Context, info backends.IndexInfo, idxMap prolly.Map, choice indexRangeChoice, keepValues bool, maxEntries int) (*indexLookupPlan, error) { //nolint:lll // for readability
+	plan := &indexLookupPlan{info: info, index: info.Name}
+	seen := make(map[string]struct{})
+	entries := 0
+	for scan := choice.stream(ctx, info, idxMap); ; {
+		e, err := scan.readEntry()
+		if err != nil {
+			return nil, err
+		}
+		plan.keys += e.gapKeys
+		if e.id == nil {
+			return plan, nil
+		}
+		if entries++; maxEntries >= 0 && entries > maxEntries {
+			return nil, nil
+		}
+		plan.keys++
+		if _, dup := seen[string(e.id)]; dup {
+			continue
+		}
+		seen[string(e.id)] = struct{}{}
+		plan.ids = append(plan.ids, e.id)
+		if keepValues {
+			plan.values = append(plan.values, e.values)
+		}
+	}
+}
+
 // indexRangeChoice is the index chooseIndexRange picked for a filter and the
 // key range, or point ranges, to scan in it.
 type indexRangeChoice struct {
@@ -956,6 +988,8 @@ type indexRangeChoice struct {
 	startKey    []byte
 	stopKey     []byte
 	pointRanges [][2][]byte
+	// bounds, when set, narrow the entries of the ranges field by field.
+	bounds keyBounds
 	// residual, set for an $or branch its ranges do not bound, is the filter
 	// the documents they hold must still match.
 	residual *types.Document
@@ -2234,10 +2268,10 @@ func isOperatorDoc(doc *types.Document) bool {
 }
 
 func (c *collection) Explain(ctx context.Context, params *backends.ExplainParams) (*backends.ExplainResult, error) {
-	ctx = withPlanTrials(ctx)
 	if params == nil {
 		params = new(backends.ExplainParams)
 	}
+	ctx = withPlanTrials(ctx, explainQueryParams(params))
 	parsedQuery := canonicalizeParsedQuery(params.Filter)
 
 	var idxInfos []backends.IndexInfo
@@ -2270,7 +2304,11 @@ func (c *collection) Explain(ctx context.Context, params *backends.ExplainParams
 		res.Iter.Close()
 		winning = wrapScanPlan(params, scan, res.Sorted)
 		if params.CountOnly {
-			winning = &explainStage{stage: "GROUP", input: countingScan(planningFilter(params.Filter), scan)}
+			counted := countingScan(planningFilter(params.Filter), scan)
+			if info, ok := minMaxKeyCountIndex(ctx, idxInfos, params); ok && params.Hint == nil && !params.Collated {
+				counted = countScanStage(info)
+			}
+			winning = &explainStage{stage: "GROUP", input: counted}
 		}
 	}
 
@@ -2291,9 +2329,14 @@ func explainQueryParams(params *backends.ExplainParams) *backends.QueryParams {
 	qp := &backends.QueryParams{Filter: params.Filter, Hint: params.Hint, Collated: params.Collated, Collation: params.Collation, Fields: params.Fields}
 	if backends.PushableSort(params.Sort) {
 		qp.Sort = params.Sort
+	} else {
+		qp.SortsInMemory = params.Sort.Len() > 0
 	}
-	if params.Limit != 0 {
+	switch {
+	case params.Limit != 0:
 		qp.LimitHint = params.Skip + max(params.Limit, -params.Limit)
+	case params.Command == "findAndModify" && params.Sort.Len() > 0:
+		qp.LimitHint = 1
 	}
 	return qp
 }
@@ -2315,6 +2358,10 @@ func fetchStage(input *explainStage) *explainStage {
 
 func ixscanStage(info backends.IndexInfo) *explainStage {
 	return &explainStage{stage: "IXSCAN", indexName: info.Name, keyPattern: keyPatternOf(info), index: info}
+}
+
+func countScanStage(info backends.IndexInfo) *explainStage {
+	return &explainStage{stage: "COUNT_SCAN", indexName: info.Name, keyPattern: keyPatternOf(info)}
 }
 
 // idPointStage is the _id point lookup, one read of the clustered _id index.
@@ -2369,7 +2416,7 @@ func countingScan(filter *types.Document, scan *explainStage) *explainStage {
 			}
 		}
 	}
-	return &explainStage{stage: "COUNT_SCAN", indexName: info.Name, keyPattern: keyPatternOf(info)}
+	return countScanStage(info)
 }
 
 // countOrDistinctStage is the plan a count or distinct runs: from index keys
@@ -2519,6 +2566,9 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 		if filterNeverMatches(params.Filter) {
 			return &explainStage{stage: "COUNT", input: &explainStage{stage: "EOF"}}
 		}
+		if info, ok := minMaxKeyCountIndex(ctx, idxInfos, params); ok {
+			return &explainStage{stage: "COUNT", input: countScanStage(info)}
+		}
 		leaf := collscanStage()
 		reduced, empty := params.Filter, false
 		if indexPicked {
@@ -2530,7 +2580,7 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 			leaf = ixscanStage(picked)
 		case indexPicked && reduced != params.Filter && !hintedOffFilter(&backends.ExplainParams{Hint: params.Hint, Filter: reduced, Collation: params.Collation}, picked) &&
 			!countFetchesToMatch(reduced) && !filterIsIn(reduced):
-			leaf = &explainStage{stage: "COUNT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
+			leaf = countScanStage(picked)
 		case indexPicked && hintedOffFilter(params, picked):
 			// A hinted index the filter does not lead fetches every entry.
 			leaf = fetchStage(ixscanStage(picked))
@@ -2544,9 +2594,9 @@ func buildCountOrDistinctPlan(ctx context.Context, params *backends.ExplainParam
 			// Its bounds hold more keys than matches, so each is fetched.
 			leaf = fetchStage(ixscanStage(picked))
 		case indexPicked:
-			leaf = &explainStage{stage: "COUNT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
+			leaf = countScanStage(picked)
 		case countsMinMaxKeyBound(params, idxInfos, &picked):
-			leaf = &explainStage{stage: "COUNT_SCAN", indexName: picked.Name, keyPattern: keyPatternOf(picked)}
+			leaf = countScanStage(picked)
 		default:
 			if _, ranged := clusteredIDBounds(ctx, params.Filter); ranged && !params.Collated && !hintIsNatural(params.Hint) {
 				leaf = clusteredStage()
@@ -3787,7 +3837,7 @@ func (c *collection) DeleteAll(ctx context.Context, params *backends.DeleteAllPa
 // filter, dotted paths, $and/$or, no covering index, ...) is declined with
 // Filtered=false and Count=0; the handler must scan.
 func (c *collection) Count(ctx context.Context, params *backends.CountParams) (*backends.CountResult, error) {
-	ctx = withPlanTrials(ctx)
+	ctx = withPlanTrials(ctx, nil)
 	m, exists, state, err := c.getMap(ctx)
 	if err != nil {
 		return nil, err
@@ -3993,16 +4043,25 @@ func (c *collection) tryIndexedCount(ctx context.Context, state *dbState, filter
 // tryExactIndexedCount counts a filter of several fields from an index whose
 // bounds hold exactly its matches, without fetching a document.
 func (c *collection) tryExactIndexedCount(ctx context.Context, state *dbState, filter *types.Document, queryCollation *types.Document, stop int64, hint any) (int64, bool, error) {
-	if slices.ContainsFunc(filter.Keys(), hasArrayIndexComponent) {
-		return 0, false, nil
-	}
-	queryColl := collation.Parse(queryCollation)
 	idxInfos, idxMaps, err := resolveIndexesLocked(ctx, c, state)
 	if err != nil {
 		return 0, false, err
 	}
-	found := -1
-	var start, end []byte
+	found, start, end, empty := exactCountIndex(ctx, idxInfos, filter, queryCollation, hint)
+	if found < 0 || empty {
+		return 0, empty, nil
+	}
+	return countIndexRange(ctx, idxMaps[found], start, end, idxInfos[found].Multikey, stop)
+}
+
+// exactCountIndex picks the index tryExactIndexedCount reads and its range, or
+// -1. empty reports that filter matches nothing.
+func exactCountIndex(ctx context.Context, idxInfos []backends.IndexInfo, filter, queryCollation *types.Document, hint any) (found int, start, end []byte, empty bool) {
+	found = -1
+	if slices.ContainsFunc(filter.Keys(), hasArrayIndexComponent) {
+		return found, nil, nil, false
+	}
+	queryColl := collation.Parse(queryCollation)
 	for i, idx := range idxInfos {
 		if idx.Lossy || collation.Parse(idx.Collation).Identity() != queryColl.Identity() && !allCollationFree(filter) ||
 			idx.PartialFilterExpression != nil && !partialIndexServes(ctx, filter, idx, queryCollation) ||
@@ -4012,7 +4071,7 @@ func (c *collection) tryExactIndexedCount(ctx context.Context, state *dbState, f
 		rf, empty := reducedForIndex(filter, idx, queryColl.IsSimple())
 		if empty {
 			if _, _, ok := exactCompoundCountBounds(idx, rf, queryColl.Comparator()); ok || indexBindsFilter(idx, filter) {
-				return 0, true, nil
+				return i, nil, nil, true
 			}
 			continue
 		}
@@ -4021,10 +4080,22 @@ func (c *collection) tryExactIndexedCount(ctx context.Context, state *dbState, f
 			found, start, end = i, s, e
 		}
 	}
-	if found < 0 {
-		return 0, false, nil
+	return found, start, end, false
+}
+
+// minMaxKeyCountIndex returns the index a count of several fields, one bounded
+// by MinKey or MaxKey, reads its keys from.
+func minMaxKeyCountIndex(ctx context.Context, idxInfos []backends.IndexInfo, params *backends.ExplainParams) (backends.IndexInfo, bool) {
+	filter := planningFilter(params.Filter)
+	if filter.Len() < 2 || hintIsNatural(params.Hint) ||
+		!slices.ContainsFunc(filter.Keys(), func(f string) bool { return boundsOnlyMinMaxKey(filter, f) }) {
+		return backends.IndexInfo{}, false
 	}
-	return countIndexRange(ctx, idxMaps[found], start, end, idxInfos[found].Multikey, stop)
+	i, _, _, empty := exactCountIndex(ctx, idxInfos, filter, params.Collation, params.Hint)
+	if i < 0 || empty {
+		return backends.IndexInfo{}, false
+	}
+	return idxInfos[i], true
 }
 
 // hasArrayIndexComponent reports whether a dotted path has a numeric
@@ -4054,29 +4125,35 @@ func allCollationFree(filter *types.Document) bool {
 // exactly the documents filter matches: filter binds the index's leading
 // fields, none descending, by equality but for the last, which may be a
 // range, one-sided on a multikey field. A multikey index holds a document
-// more than once, so its count is by id.
+// more than once, so its count is by id. MinKey and MaxKey bounds may follow
+// the range, or stand for it; mongod counts every key they reach, even one
+// holding the MinKey that {$gt: MinKey} excludes.
 func exactCompoundCountBounds(idx backends.IndexInfo, filter *types.Document, queryCmp *collation.Comparator) (start, end []byte, ok bool) {
 	n := filter.Len()
 	if n < 2 || len(idx.Key) < n {
 		return nil, nil, false
 	}
 	var prefix []byte
+	ranged := false
 	for i, kp := range idx.Key[:n] {
-		if kp.Descending || kp.Text || kp.Hashed || isGeoKey(kp) || strings.Contains(kp.Field, ".") {
+		v, err := filter.Get(kp.Field)
+		if err != nil || kp.Text || kp.Hashed || isGeoKey(kp) || strings.Contains(kp.Field, ".") {
 			return nil, nil, false
 		}
-		v, err := filter.Get(kp.Field)
-		if err != nil {
+		if countsEveryKey(idx, v) {
+			if !ranged && len(prefix) > 0 {
+				start, end = append(bytes.Clone(prefix), 0x00), append(bytes.Clone(prefix), 0xFF)
+			}
+			ranged = true
+			continue
+		}
+		if ranged || kp.Descending {
 			return nil, nil, false
 		}
 		if queryCmp != nil {
 			v = collateFilterValue(v, queryCmp)
 		}
-		if i < n-1 {
-			eq, isEq := indexEqualityValue(v)
-			if !isEq {
-				return nil, nil, false
-			}
+		if eq, isEq := indexEqualityValue(v); isEq && i < n-1 {
 			prefix = append(prefix, idxpkg.EncodeValue(eq)...)
 			continue
 		}
@@ -4089,11 +4166,23 @@ func exactCompoundCountBounds(idx backends.IndexInfo, filter *types.Document, qu
 		}
 		start = append(append([]byte(nil), prefix...), s...)
 		end = append(append([]byte(nil), prefix...), e...)
-		if n < len(idx.Key) {
+		if i < len(idx.Key)-1 {
 			start, end = bracketSuffix(start), bracketSuffix(end)
 		}
+		ranged = true
 	}
 	return start, end, true
+}
+
+// countsEveryKey reports whether mongod counts a field bounded by v, MinKey or
+// MaxKey, from every key of idx. A multikey index must not lead with arrays,
+// nor v exclude its bound.
+func countsEveryKey(idx backends.IndexInfo, v any) bool {
+	if _, _, ok := minMaxKeyBounds(v); !ok {
+		return false
+	}
+	ops := v.(*types.Document)
+	return !idx.Multikey || !idx.KeyMultikey(0) && (ops.Has("$gte") || ops.Has("$lte"))
 }
 
 // boundsExactForCount reports whether the index bounds of field condition v

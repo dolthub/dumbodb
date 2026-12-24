@@ -147,6 +147,11 @@ func runExplainedWrite(ctx context.Context, coll backends.Collection, qp *backen
 	query := &backends.QueryParams{Filter: qp.Filter, Collated: qp.Collated, Collation: qp.Collation, Hint: qp.Hint}
 	if backends.PushableSort(qp.Sort) {
 		query.Sort = qp.Sort
+	} else {
+		query.SortsInMemory = qp.Sort.Len() > 0
+	}
+	if single && qp.Sort.Len() > 0 {
+		query.LimitHint = 1
 	}
 	run.matched = scanMatching(ctx, coll, query, qp, single)
 	run.scanned = run.matched
@@ -173,6 +178,8 @@ func runExplainedFind(ctx context.Context, coll backends.Collection, qp *backend
 	}
 	if backends.PushableSort(qp.Sort) {
 		query.Sort = qp.Sort
+	} else {
+		query.SortsInMemory = qp.Sort.Len() > 0
 	}
 	var run explainRun
 	run.matched = scanMatching(ctx, coll, query, qp, false)

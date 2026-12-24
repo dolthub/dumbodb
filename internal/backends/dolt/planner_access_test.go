@@ -403,44 +403,6 @@ func TestMinMaxKeyBesideEquality(t *testing.T) {
 	}
 }
 
-// exprOr returns an $or of n branches two indexes compete for, each with a
-// $expr no document meets.
-func exprOr(n int32) *types.Document {
-	branches := types.MakeArray(int(n))
-	for i := range n {
-		branches.Append(testDoc("k", testDoc("$gte", i), "q", testDoc("$gte", i),
-			"$expr", testDoc("$lt", testArray(testDoc("$add", testArray("$k", int32(0))), -1-i))))
-	}
-	return testDoc("$or", branches)
-}
-
-// TestPlanTrialsShareTheirWork checks the trials of a query do not add up with
-// its $or branches, and that a $expr's stay small.
-func TestPlanTrialsShareTheirWork(t *testing.T) {
-	c := newOrScanCollection(t)
-	beside := exprOr(20)
-	beside.Set("k", testDoc("$gte", int32(0)))
-	for name, filter := range map[string]*types.Document{
-		"lone $or":         exprOr(20),
-		"beside a field":   beside,
-		"no $or":           testDoc("k", testDoc("$gte", int32(0)), "q", testDoc("$gte", int32(0)), "$expr", testDoc("$eq", testArray("$k", int32(-1)))),
-		"nested in an and": testDoc("$and", testArray(exprOr(20), testDoc("k", testDoc("$gte", int32(0))))),
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx := withPlanTrials(context.Background())
-			res, _, err := c.query(ctx, &backends.QueryParams{Filter: filter})
-			if err != nil {
-				t.Fatal(err)
-			}
-			res.Iter.Close()
-			// One step can pass the limit by the keys it reads.
-			if works := planTrialsFrom(ctx).works; works > exprTrialWorks+10 {
-				t.Errorf("trials did %d works, want at most %d", works, exprTrialWorks)
-			}
-		})
-	}
-}
-
 // endingContext ends once limit work is done.
 type endingContext struct {
 	context.Context
@@ -455,36 +417,140 @@ func (c *endingContext) Err() error {
 	return nil
 }
 
+// endlessIterator returns doc until the test ends, counting its reads.
+type endlessIterator struct {
+	doc   *types.Document
+	reads int
+}
+
+func (it *endlessIterator) Next() (struct{}, *types.Document, error) {
+	it.reads++
+	return struct{}{}, it.doc, nil
+}
+
+func (it *endlessIterator) Close() {}
+
+func endlessPlans() []*trialPlan {
+	rejects := func(*types.Document) (bool, error) { return false, nil }
+	plans := make([]*trialPlan, 2)
+	for i := range plans {
+		plans[i] = &trialPlan{iter: &endlessIterator{doc: types.MakeDocument(0)}, matches: rejects}
+	}
+	return plans
+}
+
+// TestTryPlansLimits checks each plan of a trial gets the whole limit, and that
+// the trial ends with its context.
+func TestTryPlansLimits(t *testing.T) {
+	plans := endlessPlans()
+	if err := tryPlans(context.Background(), plans, trialMaxResults, planTrialWorks); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range plans {
+		if p.works != planTrialWorks {
+			t.Errorf("plan %d did %d works, want %d", i, p.works, planTrialWorks)
+		}
+	}
+
+	plans = endlessPlans()
+	reads := func() int64 {
+		var n int64
+		for _, p := range plans {
+			n += int64(p.iter.(*endlessIterator).reads)
+		}
+		return n
+	}
+	ctx := &endingContext{Context: context.Background(), limit: 50, work: reads}
+	if err := tryPlans(ctx, plans, trialMaxResults, planTrialWorks); !errors.Is(err, context.DeadlineExceeded) || reads() != 50 {
+		t.Errorf("ended with %v after %d reads, want the deadline after 50", err, reads())
+	}
+}
+
+// TestOrBranchTrials checks a command tries each $or branch once, with its
+// sort: one by _id is served by the clustered scan, so no union is planned.
+func TestOrBranchTrials(t *testing.T) {
+	c := newSparseBoundCollection(t, "s_1", "t_plain", halfSparseDocs(300)...)
+	ctx := context.Background()
+	m, _, state, err := c.getMap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, maps, err := resolveIndexesLocked(ctx, c, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := testDoc("$gte", types.MinKey)
+	clause := testArray(testDoc("s", bound, "_id", testDoc("$ne", int32(1))), testDoc("s", bound, "_id", testDoc("$ne", int32(2))))
+	plan := func(ctx context.Context) (bool, error) {
+		_, _, ok, err := chooseOrBranches(ctx, state, m, infos, maps, clause, nil, nil)
+		return ok, err
+	}
+
+	tried := withPlanTrials(ctx, nil)
+	if ok, err := plan(tried); !ok || err != nil {
+		t.Fatalf("planned %v, %v", ok, err)
+	}
+	ended, cancel := context.WithCancel(tried)
+	cancel()
+	if ok, err := plan(ended); !ok || err != nil {
+		t.Errorf("tried a branch again: %v, %v", ok, err)
+	}
+	if ok, err := plan(withPlanTrials(ctx, &backends.QueryParams{Sort: testDoc("_id", int32(1))})); ok || err != nil {
+		t.Errorf("under a sort by _id, planned %v, %v", ok, err)
+	}
+}
+
+// TestTrialCreditsNoStepAhead checks a plan whose last step skipped keys past
+// the round that ends a trial is not credited with it.
+func TestTrialCreditsNoStepAhead(t *testing.T) {
+	p := &trialPlan{works: 12, advanced: 4, before: 3, ended: true}
+	p.at(10)
+	if p.works != 10 || p.advanced != 3 || p.ended {
+		t.Errorf("works %d, advanced %d, ended %v at round 10", p.works, p.advanced, p.ended)
+	}
+}
+
+func TestExprCanFail(t *testing.T) {
+	for _, tc := range []struct {
+		expr any
+		want bool
+	}{
+		{testDoc("$lt", testArray("$a", int32(3))), false},
+		{testDoc("$and", testArray(testDoc("$eq", testArray("$a", "$b")), testDoc("$not", testArray("$c")))), false},
+		{testDoc("$eq", testArray(testDoc("$literal", testDoc("$add", int32(1))), "$b")), false},
+		{testDoc("$eq", testArray(testDoc("$add", testArray("$a", int32(1))), int32(3))), true},
+		{testDoc("$and", testArray(testDoc("$gt", testArray(testDoc("$divide", testArray(int32(1), "$a")), int32(3))))), true},
+	} {
+		for _, filter := range []*types.Document{
+			testDoc("a", int32(1), "$expr", tc.expr),
+			testDoc("$or", testArray(testDoc("a", int32(1)), testDoc("$expr", tc.expr))),
+		} {
+			if got := exprCanFail(filter); got != tc.want {
+				t.Errorf("%v: got %v, want %v", filter, got, tc.want)
+			}
+		}
+	}
+}
+
 // TestPlanningStopsWithContext checks planning and reading a filter that
 // rejects every document end with their context, not after the last branch.
 func TestPlanningStopsWithContext(t *testing.T) {
 	c := newOrScanCollection(t)
-	sparse := newSparseBoundCollection(t, "s_1", "t_plain", halfSparseDocs(300)...)
-	minKeys := types.MakeArray(20)
-	for i := range int32(20) {
-		minKeys.Append(testDoc("s", testDoc("$gte", types.MinKey), "z", i))
-	}
 	rejected := types.MakeArray(5)
 	for i := range int32(5) {
 		rejected.Append(testDoc("k", testDoc("$gte", 20*i, "$lt", 20*i+20), "z", i))
 	}
-	competing := exprOr(1)
-	competing.Set("k", testDoc("$gte", int32(0)))
-	competing.Set("q", testDoc("$gte", int32(0)))
 	for name, tc := range map[string]struct {
 		c      *collection
 		filter *types.Document
 	}{
-		"$expr trial":              {c, competing},
-		"MinKey branch trials":     {sparse, testDoc("$or", minKeys)},
 		"union rejecting all read": {c, testDoc("$or", rejected)},
 	} {
 		for _, limit := range []int64{5, 50} {
 			t.Run(fmt.Sprintf("%s/%d", name, limit), func(t *testing.T) {
 				reading, examined := backends.WithExaminedCounts(context.Background())
-				reading = withPlanTrials(reading)
 				work := func() int64 {
-					return int64(planTrialsFrom(reading).works) + examined.Keys() + examined.Docs()
+					return examined.Keys() + examined.Docs()
 				}
 				ctx := &endingContext{Context: reading, limit: limit, work: work}
 				res, _, err := tc.c.query(ctx, &backends.QueryParams{Filter: tc.filter})

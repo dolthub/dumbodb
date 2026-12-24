@@ -227,6 +227,8 @@ type indexIDStream struct {
 	// index, or more than one range.
 	seen map[string]struct{}
 	gaps *intervalGaps
+	// keys, when set, reads the entries in place of ranges.
+	keys *keyScan
 	// reading is the range current reads.
 	reading [2][]byte
 	// gapKeys are keys examined outside the ranges, carried by the next
@@ -248,6 +250,15 @@ func newIndexIDStream(ctx context.Context, idxMap prolly.Map, ranges [][2][]byte
 		noGapKeys: backends.IsSBEScan(ctx)}
 	if multikey || len(ranges) > 1 {
 		s.seen = make(map[string]struct{})
+	}
+	return s
+}
+
+// stream reads choice's entries in idxMap, the map of info.
+func (choice indexRangeChoice) stream(ctx context.Context, info backends.IndexInfo, idxMap prolly.Map) *indexIDStream {
+	s := newIndexIDStream(ctx, idxMap, choice.ranges(), false, info.Multikey)
+	if choice.bounds != nil {
+		s.keys = &keyScan{idxMap: idxMap, bounds: choice.bounds}
 	}
 	return s
 }
@@ -316,6 +327,9 @@ func (s *indexIDStream) count(keys, returned int) {
 // readEntry reads the next entry across the ranges, with a nil id after the
 // last.
 func (s *indexIDStream) readEntry() (indexEntry, error) {
+	if s.keys != nil {
+		return s.keys.next(s.ctx)
+	}
 	for {
 		if s.current == nil {
 			if len(s.ranges) == 0 {
