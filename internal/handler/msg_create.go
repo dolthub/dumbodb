@@ -155,6 +155,21 @@ func (h *Handler) MsgCreate(connCtx context.Context, msg *wire.OpMsg) (*wire.OpM
 		hasExplicitOptions = true
 		params.IsTimeSeries = true
 
+		knownTimeSeriesFields := map[string]struct{}{
+			"timeField": {}, "metaField": {}, "granularity": {},
+			"bucketMaxSpanSeconds": {}, "bucketRoundingSeconds": {},
+		}
+		for _, key := range tsDoc.Keys() {
+			if _, ok := knownTimeSeriesFields[key]; ok {
+				continue
+			}
+			return nil, handlererrors.NewCommandErrorMsgWithArgument(
+				handlererrors.ErrIDLUnknownField,
+				fmt.Sprintf("BSON field 'create.timeseries.%s' is an unknown field.", key),
+				"create",
+			)
+		}
+
 		timeFieldVal, _ := tsDoc.Get("timeField")
 		if timeFieldVal == nil {
 			return nil, handlererrors.NewCommandErrorMsgWithArgument(
@@ -183,6 +198,18 @@ func (h *Handler) MsgCreate(connCtx context.Context, msg *wire.OpMsg) (*wire.OpM
 				)
 			}
 			params.MetaField = metaField
+			invalidMetaField := func(msg string) error {
+				return handlererrors.NewCommandErrorMsgWithArgument(handlererrors.ErrInvalidOptions, msg, "create")
+			}
+			if metaField == timeField {
+				return nil, invalidMetaField("The 'metaField' cannot be the same as the 'timeField'")
+			}
+			if metaField == "_id" {
+				return nil, invalidMetaField("The 'metaField' cannot be '_id'")
+			}
+			if strings.ContainsRune(metaField, '.') {
+				return nil, invalidMetaField("The 'metaField' cannot be a dotted path")
+			}
 		}
 
 		if granularityVal, _ := tsDoc.Get("granularity"); granularityVal != nil && granularityVal != types.Null {
