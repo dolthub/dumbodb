@@ -204,6 +204,14 @@ func (h *Handler) findAndModifyDocument(ctx context.Context, params *common.Find
 	if !h.DisablePushdown {
 		qp.Filter = params.Query
 	}
+	if sortsByField := params.Sort.Len() > 0 && params.Sort.Keys()[0] != "$natural"; sortsByField && !h.DisablePushdown {
+		qp.LimitHint = 1
+		if backends.PushableSort(params.Sort) {
+			qp.Sort = params.Sort
+		} else {
+			qp.SortsInMemory = true
+		}
+	}
 
 	queryRes, err := c.Query(ctx, &qp)
 	if err != nil {
@@ -214,9 +222,11 @@ func (h *Handler) findAndModifyDocument(ctx context.Context, params *common.Find
 
 	iter := common.FilterIteratorPlan(iterator.WithContext(ctx, queryRes.Iter), closer, params.Query, cmp, queryPlanMode(ctx, c, params.Query, params.Hint, queryRes))
 
-	if params.Sort.Len() > 0 {
+	switch {
+	case queryRes.Sorted && qp.Sort != nil:
+	case params.Sort.Len() > 0:
 		iter, err = common.SortIteratorWithCollation(iter, closer, params.Sort, cmp)
-	} else {
+	default:
 		// The first match is in the hinted index's order.
 		iter, err = hintedFirstMatches(ctx, c, params.Hint, params.Query, params.Collation, iter, closer, cmp)
 	}

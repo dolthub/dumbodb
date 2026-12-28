@@ -177,6 +177,9 @@ func (c *collection) trySortWalkTrial(ctx context.Context, state *dbState, prima
 	}
 
 	iter, run, err := runWalkWithin(walk, params, filterPlanWorks(plan, params)-1)
+	if iter != nil {
+		iter.index = walk.index
+	}
 	switch {
 	case err != nil:
 		return nil, trialNotRun, err
@@ -207,8 +210,14 @@ const (
 // trial target matches or the walk ends, and returns them replayed ahead of
 // the rest of the walk. After maxSteps documents, or a filter error, it
 // closes walk instead.
-func runWalkWithin(walk *sortWalkIter, params *backends.QueryParams, maxSteps int) (*replayIter, walkRun, error) {
+func runWalkWithin(walk types.DocumentsIterator, params *backends.QueryParams, maxSteps int) (*replayIter, walkRun, error) {
 	target := trialTarget(params)
+	matchers, err := backends.GetPlanMatchers()
+	if err != nil {
+		walk.Close()
+		return nil, walkFilterFailed, err
+	}
+	matches := matchers.IndexScan(params.Filter)
 	var examined []*types.Document
 	matched := 0
 	for len(examined) < maxSteps {
@@ -221,7 +230,7 @@ func runWalkWithin(walk *sortWalkIter, params *backends.QueryParams, maxSteps in
 			return nil, walkFilterFailed, err
 		}
 		examined = append(examined, doc)
-		match, err := backends.MatchPartialFilter(doc, params.Filter)
+		match, err := matches(doc)
 		if err != nil {
 			walk.Close()
 			return nil, walkFilterFailed, nil
@@ -239,7 +248,9 @@ func runWalkWithin(walk *sortWalkIter, params *backends.QueryParams, maxSteps in
 // replayIter yields docs, then the rest of the iterator they were read from.
 type replayIter struct {
 	docs []*types.Document
-	rest *sortWalkIter
+	rest types.DocumentsIterator
+	// index is the index the replayed walk reads, if it is one.
+	index string
 }
 
 func (it *replayIter) Next() (struct{}, *types.Document, error) {

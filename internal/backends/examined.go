@@ -48,6 +48,14 @@ func (e *ExaminedCounts) AddEntries(n int) {
 	}
 }
 
+// ResetEntries drops the entries counted so far, those of a plan not used; a
+// nil e counts nothing.
+func (e *ExaminedCounts) ResetEntries() {
+	if e != nil {
+		e.entries.Store(0)
+	}
+}
+
 // Branches returns the counts of each index scan under an OR or SORT_MERGE
 // stage, in plan order.
 func (e *ExaminedCounts) Branches() []ExplainBranchCounts {

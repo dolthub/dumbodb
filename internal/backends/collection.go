@@ -110,6 +110,10 @@ type QueryParams struct {
 	// unbounded. It only informs planning; the backend does not apply it.
 	LimitHint int64
 
+	// SortsInMemory is set when the caller orders the documents by a sort
+	// that Sort does not hold, so it reads them all whatever its limit.
+	SortsInMemory bool
+
 	// Hint forces index selection: a name string or key-pattern document
 	// selects that index; {$natural: <int>} forces a collection scan.
 	Hint any
@@ -130,6 +134,10 @@ type QueryParams struct {
 	// Fields, if non-nil, names the only top-level fields the caller reads.
 	// Returned documents may omit any other field.
 	Fields []string
+
+	// Returned, if non-nil, names those of Fields the caller reads other than
+	// to apply Filter: none when it only counts. It only informs planning.
+	Returned []string
 }
 
 type QueryResult struct {
@@ -297,9 +305,16 @@ type ExplainParams struct {
 	// QueryParams.Fields.
 	Fields []string
 
+	// Returned is QueryParams.Returned for the explained read.
+	Returned []string
+
 	// CountOnly is set for a pipeline that only counts the documents Filter
 	// matches in a $group, which MongoDB plans as a GROUP over a scan.
 	CountOnly bool
+
+	// SBE is set for an aggregation mongod runs in its SBE engine, which plans
+	// an $or without SUBPLAN.
+	SBE bool
 }
 
 type ExplainResult struct {

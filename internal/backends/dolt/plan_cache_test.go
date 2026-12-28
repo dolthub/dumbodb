@@ -165,8 +165,8 @@ func TestPlanCacheSkipsTheTrial(t *testing.T) {
 		t.Fatalf("filter-won trial walked = %v with %d cache entries; want the filter recorded", walked, b.planCache.len())
 	}
 	keys, docs, walked := examined(moderate(250))
-	if walked || keys != 249 || docs != 249 {
-		t.Fatalf("cached filter plan examined %d keys, %d docs (walked %v); want only the filter's 249", keys, docs, walked)
+	if walked || keys != 249 || docs != 5 {
+		t.Fatalf("cached filter plan examined %d keys, %d docs (walked %v); want the filter's 249 keys and the 5 documents read", keys, docs, walked)
 	}
 
 	ctx := context.Background()

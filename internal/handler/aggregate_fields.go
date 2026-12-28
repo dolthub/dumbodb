@@ -86,6 +86,24 @@ func pipelineRootFields(pipeline []any) ([]string, bool) {
 	return nil, false
 }
 
+// pipelineReturnedFields is pipelineRootFields without the fields only the
+// leading $match stages read. It is empty, not nil, for a pipeline that only
+// counts.
+func pipelineReturnedFields(pipeline []any) []string {
+	for len(pipeline) > 0 {
+		stage, _ := pipeline[0].(*types.Document)
+		if stage == nil || stage.Len() == 0 || stage.Command() != "$match" {
+			break
+		}
+		pipeline = pipeline[1:]
+	}
+	roots, ok := pipelineRootFields(pipeline)
+	if ok && roots == nil {
+		return []string{}
+	}
+	return roots
+}
+
 // appendProjectStageRootFields adds the fields an inclusion $project reads and
 // reports whether it includes anything. It returns false for exclusions.
 func appendProjectStageRootFields(projection *types.Document, roots *[]string, top bool) (included, ok bool) {

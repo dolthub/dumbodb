@@ -242,6 +242,7 @@ func (h *Handler) execCountReading(ctx context.Context, c backends.Collection, p
 	var qp backends.QueryParams
 	qp.Collated = cmp != nil
 	qp.Hint = params.Hint
+	qp.Returned = []string{}
 	if !h.DisablePushdown {
 		qp.Filter = params.Filter
 	}

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"time"
 
 	"github.com/FerretDB/wire"
 
@@ -56,6 +57,9 @@ type explainRun struct {
 	// at most skip plus limit.
 	sorted     *int32
 	keys, docs int64
+	// entries are the index entries a streaming scan returned, zero when none
+	// counted them.
+	entries int64
 	// branches are the counts of the index scans under an OR or SORT_MERGE
 	// stage.
 	branches []backends.ExplainBranchCounts
@@ -74,7 +78,7 @@ func (run explainRun) outerDocs() int64 {
 // runs it, counting the index keys and documents it reads. A backend error
 // leaves the counts reached so far, so the caller still produces a
 // structurally valid executionStats document.
-func (h *Handler) runExplained(ctx context.Context, coll backends.Collection, params *common.ExplainParams, qp *backends.ExplainParams, viaView bool) explainRun {
+func (h *Handler) runExplained(ctx context.Context, coll backends.Collection, params *common.ExplainParams, qp *backends.ExplainParams, viaView bool, plan *types.Document) explainRun {
 	ctx, examined := backends.WithExaminedCounts(ctx)
 	var run explainRun
 	switch {
@@ -83,7 +87,7 @@ func (h *Handler) runExplained(ctx context.Context, coll backends.Collection, pa
 	case qp.Command == "count" && !viaView:
 		run = h.runExplainedCount(ctx, coll, params, qp)
 	case qp.Command == "distinct" && !viaView:
-		run = h.runExplainedDistinct(ctx, coll, params, qp)
+		run = h.runExplainedDistinct(ctx, coll, params, qp, planHasStage(plan, "DISTINCT_SCAN"))
 	case qp.Command == "update" || qp.Command == "delete" || qp.Command == "findAndModify":
 		run = runExplainedWrite(ctx, coll, qp)
 	default:
@@ -92,8 +96,8 @@ func (h *Handler) runExplained(ctx context.Context, coll backends.Collection, pa
 	run.keys, run.docs, run.branches = examined.Keys(), examined.Docs(), examined.Branches()
 	// A scan streaming index entries counts what it returned; the stage
 	// above it filters them.
-	if entries := examined.Entries(); entries > 0 {
-		run.scanned = int32(entries)
+	if run.entries = examined.Entries(); run.entries > 0 {
+		run.scanned = int32(run.entries)
 	}
 	return run
 }
@@ -114,17 +118,22 @@ func (h *Handler) runExplainedCount(ctx context.Context, coll backends.Collectio
 	return explainRun{matched: matched, scanned: matched}
 }
 
-func (h *Handler) runExplainedDistinct(ctx context.Context, coll backends.Collection, params *common.ExplainParams, qp *backends.ExplainParams) explainRun {
+// runExplainedDistinct runs a distinct; keysOnly is set when its plan is a
+// DISTINCT_SCAN, which returns the values rather than the matching documents.
+func (h *Handler) runExplainedDistinct(ctx context.Context, coll backends.Collection, params *common.ExplainParams, qp *backends.ExplainParams, keysOnly bool) explainRun {
 	dp, err := common.GetDistinctParams(params.Command, h.L)
 	if err != nil {
 		return explainRun{}
 	}
 	dp.Collation = qp.Collation
-	values, err := h.execDistinct(ctx, coll, dp, collation.Parse(qp.Collation).Comparator())
+	values, read, err := h.execDistinctReading(ctx, coll, dp, collation.Parse(qp.Collation).Comparator())
 	if err != nil {
 		return explainRun{}
 	}
-	n := int32(values.Len())
+	n := read
+	if keysOnly {
+		n = int32(values.Len())
+	}
 	return explainRun{returned: n, matched: n, scanned: n}
 }
 
@@ -138,6 +147,11 @@ func runExplainedWrite(ctx context.Context, coll backends.Collection, qp *backen
 	query := &backends.QueryParams{Filter: qp.Filter, Collated: qp.Collated, Collation: qp.Collation, Hint: qp.Hint}
 	if backends.PushableSort(qp.Sort) {
 		query.Sort = qp.Sort
+	} else {
+		query.SortsInMemory = qp.Sort.Len() > 0
+	}
+	if single && qp.Sort.Len() > 0 {
+		query.LimitHint = 1
 	}
 	run.matched = scanMatching(ctx, coll, query, qp, single)
 	run.scanned = run.matched
@@ -158,12 +172,14 @@ func runExplainedWrite(ctx context.Context, coll backends.Collection, qp *backen
 // every candidate is examined and the limit only caps what is returned.
 func runExplainedFind(ctx context.Context, coll backends.Collection, qp *backends.ExplainParams) explainRun {
 	limit := int32(max(qp.Limit, -qp.Limit))
-	query := &backends.QueryParams{Filter: qp.Filter, Collated: qp.Collated, Collation: qp.Collation, Hint: qp.Hint, Fields: qp.Fields}
+	query := &backends.QueryParams{Filter: qp.Filter, Collated: qp.Collated, Collation: qp.Collation, Hint: qp.Hint, Fields: qp.Fields, Returned: qp.Returned}
 	if limit > 0 {
 		query.LimitHint = qp.Skip + int64(limit)
 	}
 	if backends.PushableSort(qp.Sort) {
 		query.Sort = qp.Sort
+	} else {
+		query.SortsInMemory = qp.Sort.Len() > 0
 	}
 	var run explainRun
 	run.matched = scanMatching(ctx, coll, query, qp, false)
@@ -263,11 +279,19 @@ func cloneExecutionStage(node *types.Document, run explainRun, root, aboveMatch 
 	case skipUnderFetch || stage == "SKIP" && !aboveMatch:
 		nReturned = run.returned
 	case childArr != nil:
-		// An OR or SORT_MERGE returns each document its branches found once,
-		// all fetched.
-		nReturned = int32(run.outerDocs())
+		// An OR or SORT_MERGE returns each document its branches found once.
+		if nReturned = run.scanned; run.entries == 0 {
+			nReturned = int32(run.outerDocs())
+		}
 	case stage == "FETCH" || stage == "COLLSCAN" || stage == "CLUSTERED_IXSCAN":
 		nReturned = run.matched
+	case stage == "SUBPLAN" && run.writes == nil:
+		// A count's plan passes up what it matched, though the count itself
+		// returns nothing.
+		nReturned = run.matched
+		if child, _ := childDoc.Get("stage"); child == "OR" || child == "IXSCAN" {
+			nReturned = run.scanned
+		}
 	case stage == "SORT" && aboveMatch && run.sorted != nil:
 		nReturned = *run.sorted
 	case childDoc == nil || !aboveMatch:
@@ -325,6 +349,17 @@ func cloneExecutionStage(node *types.Document, run explainRun, root, aboveMatch 
 		d.Set("inputStages", out)
 	}
 	return d
+}
+
+func planHasStage(plan *types.Document, stage string) bool {
+	for plan != nil {
+		if s, _ := plan.Get("stage"); s == stage {
+			return true
+		}
+		child, _ := plan.Get("inputStage")
+		plan, _ = child.(*types.Document)
+	}
+	return false
 }
 
 func isProjectionStage(stage any) bool {
@@ -539,9 +574,12 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 	switch {
 	case h.DisablePushdown:
 	case params.CommandName == "find":
-		qp.Fields, _ = findRootFields(&common.FindParams{Filter: params.Filter, Sort: params.Sort, Projection: params.Projection})
+		fp := &common.FindParams{Filter: params.Filter, Sort: params.Sort, Projection: params.Projection}
+		qp.Fields, _ = findRootFields(fp)
+		qp.Returned = findReturnedFields(fp)
 	case params.Aggregate && !viaView:
 		qp.Fields, _ = pipelineRootFields(params.StagesDocs)
+		qp.Returned = pipelineReturnedFields(params.StagesDocs)
 	}
 	var afterCount []any
 	if params.Aggregate && !viaView && !h.DisablePushdown {
@@ -621,6 +659,7 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 		qp.Projection, qp.WindowedProjection = dependencyProjection(pipelineDocs, sbe)
 	}
 
+	qp.SBE = sbe.runsInSBE()
 	res, err := coll.Explain(connCtx, qp)
 	if err != nil {
 		return nil, lazyerrors.Error(err)
@@ -654,7 +693,9 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 		if sbe.runsInSBE() {
 			runCtx = backends.WithSBEScan(runCtx)
 		}
-		run := h.runExplained(runCtx, coll, params, qp, viaView)
+		started := time.Now()
+		run := h.runExplained(runCtx, coll, params, qp, viaView, winningPlanDoc)
+		elapsed := time.Since(started)
 		// A counting GROUP returns one document, the count.
 		if qp.CountOnly || (viaView && params.CommandName == "count") {
 			run.returned = min(run.returned, 1)
@@ -664,7 +705,7 @@ func (h *Handler) MsgExplain(connCtx context.Context, msg *wire.OpMsg) (reply *w
 		executionStats := must.NotFail(types.NewDocument(
 			"executionSuccess", true,
 			"nReturned", run.returned,
-			"executionTimeMillis", int64(0),
+			"executionTimeMillis", elapsed.Milliseconds(),
 			"totalKeysExamined", int32(run.keys),
 			"totalDocsExamined", examinedDocs(winningPlanDoc, run),
 			"executionStages", executionStages,

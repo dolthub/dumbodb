@@ -375,6 +375,8 @@ func (h *Handler) makeFindQueryParams(ctx context.Context, params *common.FindPa
 		// A $natural sort is honored by the scan; a field sort may be served by
 		// walking an index, which the backend reports with QueryResult.Sorted.
 		qp.Sort = params.Sort
+	default:
+		qp.SortsInMemory = params.Sort.Len() > 0
 	}
 
 	// Limit pushdown is not applied if:
@@ -388,7 +390,7 @@ func (h *Handler) makeFindQueryParams(ctx context.Context, params *common.FindPa
 
 	if !h.DisablePushdown {
 		if fields, ok := findRootFields(params); ok {
-			qp.Fields = fields
+			qp.Fields, qp.Returned = fields, findReturnedFields(params)
 		}
 	}
 	// With no projection find only reads documents and returns them as
@@ -641,7 +643,7 @@ func wrapFindExecutorError(err error, ns string) error {
 		return err
 	}
 	inner := cmdErr.Err().Error()
-	if strings.Contains(inner, "Executor error during") {
+	if strings.Contains(inner, "Executor error during") || strings.HasPrefix(inner, common.PlanTrialErrorPrefix) {
 		return err
 	}
 	return handlererrors.NewCommandErrorMsg(

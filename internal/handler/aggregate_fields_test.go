@@ -15,6 +15,7 @@
 package handler
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -71,6 +72,30 @@ func TestPipelineRootFields(t *testing.T) {
 			got, ok := pipelineRootFields(tc.pipeline)
 			require.Equal(t, tc.ok, ok)
 			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestPipelineReturnedFields(t *testing.T) {
+	match := must.NotFail(types.NewDocument("$match", must.NotFail(types.NewDocument("a", int32(1)))))
+	group := func(id any) *types.Document {
+		sum := must.NotFail(types.NewDocument("$sum", int32(1)))
+		return must.NotFail(types.NewDocument("$group", must.NotFail(types.NewDocument("_id", id, "n", sum))))
+	}
+	for name, tc := range map[string]struct {
+		pipeline []any
+		want     []string
+	}{
+		"Count":        {[]any{match, group(int32(1))}, []string{}},
+		"TwoMatches":   {[]any{match, match, group(types.Null)}, []string{}},
+		"GroupByField": {[]any{match, group("$b")}, []string{"b"}},
+		"Documents":    {[]any{match}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := pipelineReturnedFields(tc.pipeline)
+			if !slices.Equal(got, tc.want) || (got == nil) != (tc.want == nil) {
+				t.Errorf("got %#v, want %#v", got, tc.want)
+			}
 		})
 	}
 }
